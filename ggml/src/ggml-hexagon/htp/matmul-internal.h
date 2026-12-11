@@ -68,6 +68,8 @@
 extern const uint8_t expand_x32_e8m0[128];
 extern const uint8_t kvalues_iq4nl_lut[];
 extern const uint8_t kvalues_mxfp4_lut[];
+extern const uint8_t kvalues_iq2s_lut[];
+extern const uint8_t kvalues_iq3xxs_lut[];
 extern const uint8_t * iq2xxs_vtcm_lut;
 
 void iq2xxs_lut_copy(uint8_t * restrict lut);
@@ -127,6 +129,18 @@ static inline HVX_Vector unpack_q3_k_low2(const HVX_Vector * restrict vptr, int 
 static inline HVX_Vector unpack_q3_k_group(const HVX_Vector * restrict vptr, int g, HVX_Vector mask_03) {
     HVX_VectorPred q_neg = Q6_Q_vand_VR(vptr[2], 0x01010101u << g);
     return Q6_V_vandor_VQR(unpack_q3_k_low2(vptr, g, mask_03), q_neg, 0xFCFCFCFC);
+}
+
+// IQ3_XXS: x = lut * scale / 8, the LUT holds 2 * grid and the tile scale is d * (1 + 2 * ls)
+#define IQ3XXS_W_SCALE 0.125f
+
+// IQ2_S: x = lut * scale / 16, the LUT holds 2 * grid and the tile scale is d * (1 + 2 * ls)
+#define IQ2S_W_SCALE 0.0625f
+
+// IQ2_S k-group g as signed bytes: kvalues_iq2s_lut[code | sign << 2], codes and signs are in the Q3_K planes
+static inline HVX_Vector unpack_iq2_s_group(const HVX_Vector * restrict vptr, int g, HVX_Vector mask_03, HVX_Vector v_lut) {
+    HVX_VectorPred q_neg = Q6_Q_vand_VR(vptr[2], 0x01010101u << g);
+    return Q6_Vb_vlut32_VbVbI(Q6_V_vandor_VQR(unpack_q3_k_low2(vptr, g, mask_03), q_neg, 0x04040404), v_lut, 0);
 }
 
 // Q2_K: fp16 d (*v_d) and -dmin (*v_m) of the 32 rows of a super-block (8 tiles, VTCM stride 384), each in both vector halves

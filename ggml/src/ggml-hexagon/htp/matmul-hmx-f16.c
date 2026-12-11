@@ -399,7 +399,8 @@ static inline tiled_dequant_task_fn_t hmx_f16_get_dequant_worker_fn(int weight_t
         case HTP_TYPE_IQ4_NL:
         case HTP_TYPE_IQ4_XS:  return dequantize_tiled_weight_to_fp16_task_iq4_nl;
         case HTP_TYPE_Q4_1:
-        case HTP_TYPE_Q4_K:    return dequantize_tiled_weight_to_fp16_task_q4_1;
+        case HTP_TYPE_Q4_K:
+        case HTP_TYPE_IQ3_S:   return dequantize_tiled_weight_to_fp16_task_q4_1;
         case HTP_TYPE_MXFP4:   return dequantize_tiled_weight_to_fp16_task_mxfp4;
         case HTP_TYPE_NVFP4:   return dequantize_tiled_weight_to_fp16_task_nvfp4;
         case HTP_TYPE_F8_E4M3: return dequantize_tiled_weight_to_fp16_task_f8_e4m3;
@@ -410,6 +411,8 @@ static inline tiled_dequant_task_fn_t hmx_f16_get_dequant_worker_fn(int weight_t
         case HTP_TYPE_Q5_K:    return dequantize_tiled_weight_to_fp16_task_q5_k;
         case HTP_TYPE_Q6_K:    return dequantize_tiled_weight_to_fp16_task_q6_k;
         case HTP_TYPE_Q3_K:    return dequantize_tiled_weight_to_fp16_task_q3_k;
+        case HTP_TYPE_IQ2_S:   return dequantize_tiled_weight_to_fp16_task_iq2_s;
+        case HTP_TYPE_IQ3_XXS: return dequantize_tiled_weight_to_fp16_task_iq3_xxs;
         case HTP_TYPE_Q2_K:    return dequantize_tiled_weight_to_fp16_task_q2_k;
         case HTP_TYPE_Q1_0:    return dequantize_tiled_weight_to_fp16_task_q1_0;
         case HTP_TYPE_Q2_0:    return dequantize_tiled_weight_to_fp16_task_q2_0;

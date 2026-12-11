@@ -109,15 +109,18 @@ static inline uint32_t htp_tensor_get_tile_size(int type) {
     switch (type) {
         case HTP_TYPE_Q4_0:   return HTP_TENSOR_TILE_SIZE_Q4_0;
         case HTP_TYPE_IQ4_NL:
-        case HTP_TYPE_IQ4_XS: return HTP_TENSOR_TILE_SIZE_IQ4_NL;
-        case HTP_TYPE_Q4_1:   return HTP_TENSOR_TILE_SIZE_Q4_1;
+        case HTP_TYPE_IQ4_XS:
+        case HTP_TYPE_IQ3_XXS: return HTP_TENSOR_TILE_SIZE_IQ4_NL;
+        case HTP_TYPE_Q4_1:
+        case HTP_TYPE_IQ3_S:  return HTP_TENSOR_TILE_SIZE_Q4_1;
         case HTP_TYPE_Q5_0:   return HTP_TENSOR_TILE_SIZE_Q5_0;
         case HTP_TYPE_Q5_1:   return HTP_TENSOR_TILE_SIZE_Q5_1;
         case HTP_TYPE_Q4_K:   return HTP_TENSOR_TILE_SIZE_Q4_K;
         case HTP_TYPE_Q8_0:   return HTP_TENSOR_TILE_SIZE_Q8_0;
         case HTP_TYPE_Q5_K:   return HTP_TENSOR_TILE_SIZE_Q5_K;
         case HTP_TYPE_Q6_K:   return HTP_TENSOR_TILE_SIZE_Q6_K;
-        case HTP_TYPE_Q3_K:   return HTP_TENSOR_TILE_SIZE_Q3_K;
+        case HTP_TYPE_Q3_K:
+        case HTP_TYPE_IQ2_S:  return HTP_TENSOR_TILE_SIZE_Q3_K;
         case HTP_TYPE_Q2_K:   return HTP_TENSOR_TILE_SIZE_Q2_K;
         case HTP_TYPE_Q1_0:   return HTP_TENSOR_TILE_SIZE_Q1_0;
         case HTP_TYPE_Q2_0:   return HTP_TENSOR_TILE_SIZE_Q2_0;
@@ -170,6 +173,9 @@ static inline uint32_t htp_tensor_get_row_size(int type, uint32_t ne00) {
         case HTP_TYPE_Q5_K:   return (ne00 / 256) * 176;
         case HTP_TYPE_Q6_K:   return (ne00 / 256) * 210;
         case HTP_TYPE_IQ4_XS: return (ne00 / 256) * 136;
+        case HTP_TYPE_IQ3_S:  return (ne00 / 256) * 110;
+        case HTP_TYPE_IQ2_S:  return (ne00 / 256) * 82;
+        case HTP_TYPE_IQ3_XXS: return (ne00 / 256) * 98;
         case HTP_TYPE_Q1_0:   return (ne00 / HTP_TENSOR_TILE_K_Q1_0) * 18;
         case HTP_TYPE_I32:    return ne00 * 4;
         case HTP_TYPE_I64:    return ne00 * 8;

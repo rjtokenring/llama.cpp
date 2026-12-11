@@ -27,6 +27,17 @@ const uint8_t __attribute__((aligned(VLEN))) kvalues_iq4nl_lut[] = {
     0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0,
 };
 
+// IQ3_XXS weight LUT: index = grid code | sign << 3, value = 2 * grid value (4, 12, .. 52, 62)
+const uint8_t __attribute__((aligned(VLEN))) kvalues_iq3xxs_lut[VLEN] = {
+    8,    0, 24,   0, 40,   0, 56,   0, 72,   0, 88,   0, 104,  0, 124,  0,
+    0xF8, 0, 0xE8, 0, 0xD8, 0, 0xC8, 0, 0xB8, 0, 0xA8, 0, 0x98, 0, 0x84, 0,
+};
+
+// IQ2_S weight LUT: index = grid code | sign << 2, value = 2 * grid value (8, 25, 43), index 3 and 7 are not used
+const uint8_t __attribute__((aligned(VLEN))) kvalues_iq2s_lut[VLEN] = {
+    16, 0, 50, 0, 86, 0, 0, 0, 0xF0, 0, 0xCE, 0, 0xAA, 0, 0, 0,
+};
+
 const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_lut[] = {
     0,    0, 1,    0, 2,    0, 3, 0, 4, 0, 6, 0, 8, 0, 12, 0, 0, 0, 0xff, 0, 0xfe, 0, 0xfd, 0, 0xfc, 0,
     0xfa, 0, 0xf8, 0, 0xf4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0,    0, 0,    0, 0,    0, 0,    0,

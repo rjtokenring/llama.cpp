@@ -108,6 +108,12 @@ columns `k = 0..31` are split into 8 groups `g = k / 4` of 4 consecutive columns
   - **Quants**: the 4-bit indices of the 32-element group, same layout as `IQ4_NL`.
   - **Scales**: 32 FP16 values, storing `d * (ls - 32)` of the group for each row (rounded to FP16, so the tile is larger than `block_iq4_xs` and not bit-exact).
 
+- **IQ3_XXS** (stored in the `IQ4_NL` tile shape, 576 bytes per tile):
+  - **Quants**: 4-bit index `code | sign << 3`, `code = 0..7` for the `iq3xxs_grid` values `4, 12, .. 52, 62`, same layout as `IQ4_NL`.
+  - **Scales**: 32 FP16 values, storing `d * (1 + 2 * ls)` of the group for each row (rounded to FP16, so the tile is larger than `block_iq3_xxs` and not bit-exact).
+
+    The kernels read the weight as `kvalues_iq3xxs_lut[index]` (2 x grid value) and apply the remaining `1 / 8` (`IQ3XXS_W_SCALE`) after the scale, because `d * (1 + 2 * ls) / 4` can be subnormal in FP16.
+
 - **MXFP4** (544 bytes per tile, `HTP_TENSOR_TILE_SIZE_MXFP4`):
   - **Quants** (bytes 0..511, 512 bytes):
     Same 4-K-grouped nibble layout as `Q4_0`, storing 4-bit OCP Microscaling FP4 (E2M1) values.
@@ -135,6 +141,10 @@ columns `k = 0..31` are split into 8 groups `g = k / 4` of 4 consecutive columns
     Same 4-K-grouped nibble layout as `Q4_0`.
   - **Scales** (bytes 512..639, 128 bytes):
     32 pairs of FP16 values (`ggml_half`): `scale[2 * row + 0] = d` (scale) and `scale[2 * row + 1] = m` (min) for each row `row = 0..31`.
+
+- **IQ3_S** (stored as `Q4_1` tiles, 640 bytes per tile):
+  - **Quants**: 4-bit `q` with weight `db * (2 * q - 15)`: `q = 8 + m` for the grid value `2 * m + 1`, `q = 7 - m` when its sign bit is set.
+  - **Scales**: 32 pairs of FP16 values `(2 * db, -15 * db)`, `db = d * (1 + 2 * ls)` of the 32-element group (rounded to FP16, so the tile is larger than `block_iq3_s` and not bit-exact).
 
 - **Q5_0** (704 bytes per tile, `HTP_TENSOR_TILE_SIZE_Q5_0`):
   - **Quants** (bytes 0..511): same 4-K-grouped nibble layout as `Q4_0`, holding the low 4 bits.
@@ -213,6 +223,13 @@ Byte ordering: `Q2_K`, `Q3_K`, and `Q6_K` use `vrmpy` byte order within each 128
   - `bytes   0..255` (vec 0..1): low 2 bits; vec `m` holds groups `4m..4m+3` at bit offsets 0, 2, 4, 6.
   - `bytes 256..383` (vec 2): sign mask, bit `g` set when `hmask` is 0 (quant = `low2 - 4`).
   - `bytes 384..511` (vec 3): FP16 scales `d * (scales[] - 32)`: `fp16[0..31]` for k 0..15, `fp16[32..63]` for k 16..31.
+
+- **IQ2_S** (stored in the `Q3_K` tile shape, 512 bytes per tile):
+  - `bytes   0..255` (vec 0..1): 2-bit grid codes `0, 1, 2` for the `iq2s_grid` values `8, 25, 43`, same layout as the `Q3_K` low 2 bits.
+  - `bytes 256..383` (vec 2): sign mask, bit `g` set when the weight is negative.
+  - `bytes 384..511` (vec 3): FP16 scales `d * (1 + 2 * ls)` of the 16-element group: `fp16[0..31]` for k 0..15, `fp16[32..63]` for k 16..31 (rounded to FP16, so the tile is larger than `block_iq2_s` and not bit-exact).
+
+    The kernels read the weight as `kvalues_iq2s_lut[code | sign << 2]` (2 x grid value) and apply the remaining `1 / 16` (`IQ2S_W_SCALE`) after the scale, because `d * (1 + 2 * ls) / 8` can be subnormal in FP16.
 
 - **Q4_K** (640 bytes per tile, `HTP_TENSOR_TILE_SIZE_Q4_K`, same layout as Q4_1 tile; each 256-k super-block splits into 8 tiles of 32 k):
   - `bytes   0..511` (vec 0..3): 4-bit quants in 4-K-grouped order; `tile[p * 128 + row * 4 + j]` holds `k = 8*p + j` (low nibble) and `k = 8*p + 4 + j` (high nibble).
