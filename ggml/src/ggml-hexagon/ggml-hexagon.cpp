@@ -323,8 +323,9 @@ struct ggml_hexagon_session {
 
     std::unordered_set<ggml_hexagon_shared_buffer *>                     buffers;
     std::unordered_map<int, std::unique_ptr<ggml_hexagon_shared_buffer>> cloned_buffers;
-    std::unordered_set<ggml_hexagon_session *>                           virt_peers;
-    std::unordered_set<ggml_hexagon_session *>                           phys_peers;
+    // peer -> seq of the peer batch this session depends on
+    std::unordered_map<ggml_hexagon_session *, uint64_t>                 virt_peers;
+    std::unordered_map<ggml_hexagon_session *, uint64_t>                 phys_peers;
 
     uint32_t n_threads   = 0;
     uint32_t n_hvx       = 0;
@@ -385,12 +386,11 @@ struct ggml_hexagon_session {
     void release_buffer(const ggml_hexagon_shared_buffer*);
     void unclone_buffer(const ggml_hexagon_shared_buffer*);
 
+    // The dependency is on the peer batch that is still open (it holds the latest op).
     void add_peer(ggml_hexagon_session * peer) {
-        if (this->phys_idx == peer->phys_idx) {
-            virt_peers.insert(peer);
-        } else {
-            phys_peers.insert(peer);
-        }
+        auto & peers = this->phys_idx == peer->phys_idx ? virt_peers : phys_peers;
+        auto & seq   = peers[peer];
+        seq = std::max<uint64_t>(seq, peer->batch_req_seq + 1);
     }
 };
 
@@ -1887,16 +1887,25 @@ struct ggml_hexagon_opqueue {
 };
 
 void ggml_hexagon_session::flush_peers() {
+    // A peer whose batch was already submitted is not flushed again: flushing it would
+    // also flush its own (possibly stale) peers, which can submit a newer batch of this
+    // session ahead of the peer batch it depends on.
     auto vpeers = std::move(virt_peers);
     virt_peers.clear();
-    for (auto * peer : vpeers) {
-        peer->flush_sync();
+    for (auto [peer, seq] : vpeers) {
+        if (peer->batch_req_seq < seq) {
+            peer->flush_sync();
+        } else {
+            peer->flush_pending();
+        }
     }
 
     auto ppeers = std::move(phys_peers);
     phys_peers.clear();
-    for (auto * peer : ppeers) {
-        peer->flush_async();
+    for (auto [peer, seq] : ppeers) {
+        if (peer->batch_req_seq < seq) {
+            peer->flush_async();
+        }
     }
 
     for (auto & sub : this->mdev.sessions) {
@@ -3031,7 +3040,9 @@ static bool ggml_hexagon_cpy_tensor_async_virt(ggml_backend_t backend_src, ggml_
     HEX_VERBOSE("ggml-hex: %s cpy-tensor-async %s -> %s size %zu\n",
                 sess_dst->name.c_str(), src->name, dst->name, ggml_nbytes(src));
 
-    sess_dst->enqueue_cpy(src, dst);
+    // The copy runs in the source queue, so later writes of the source session cannot
+    // overtake it; the destination flushes the source before running its own batch.
+    sess_src->enqueue_cpy(src, dst);
     sess_dst->add_peer(sess_src);
 
     return true;
