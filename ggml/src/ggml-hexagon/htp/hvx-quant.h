@@ -2,6 +2,7 @@
 #define HVX_QUANT_H
 
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -315,16 +316,21 @@ static inline void hvx_dequantize_row_flat_bf16_f32(float * restrict dst_ptr, co
     }
 }
 
-static inline void hvx_dequantize_row_flat_q1_0_f32(float * restrict dst_ptr, const void * restrict src_ptr, uint32_t n) {
+// word lane k = 1 << k
+static inline HVX_Vector hvx_vec_bit_mask_u32(void) {
     static const uint32_t __attribute__((aligned(128))) bit_mask[32] = {
         1u <<  0, 1u <<  1, 1u <<  2, 1u <<  3, 1u <<  4, 1u <<  5, 1u <<  6, 1u <<  7,
         1u <<  8, 1u <<  9, 1u << 10, 1u << 11, 1u << 12, 1u << 13, 1u << 14, 1u << 15,
         1u << 16, 1u << 17, 1u << 18, 1u << 19, 1u << 20, 1u << 21, 1u << 22, 1u << 23,
         1u << 24, 1u << 25, 1u << 26, 1u << 27, 1u << 28, 1u << 29, 1u << 30, 1u << 31,
     };
+    return *(const HVX_Vector *) bit_mask;
+}
+
+static inline void hvx_dequantize_row_flat_q1_0_f32(float * restrict dst_ptr, const void * restrict src_ptr, uint32_t n) {
     const int nb = n / QK1_0;
     const block_q1_0 * src = (const block_q1_0 *) src_ptr;
-    const HVX_Vector v_bit_mask = *(const HVX_Vector *) bit_mask;
+    const HVX_Vector v_bit_mask = hvx_vec_bit_mask_u32();
     const HVX_Vector v_zero     = Q6_V_vzero();
     const HVX_Vector v_sign_bit = Q6_V_vsplat_R(0x80000000);
 
@@ -408,6 +414,59 @@ static inline void hvx_dequantize_row_flat_q4_0_f32(float * restrict dst_ptr, co
         HVX_Vector res   = hvx_vec_mul_f32_f32(v_f32, vd);
 
         hvx_vmem(dst_ptr + i * QK4_0) = res;
+    }
+}
+
+// 16 bytes of nibbles to 32 words: the low nibbles first, then the high nibbles
+static inline HVX_Vector hvx_unpack_nibbles_x32_i32(HVX_Vector v_qs) {
+    const HVX_VectorPred q16  = Q6_Q_vsetq_R(16);
+    const HVX_Vector     v_lo = Q6_V_vand_VV(v_qs, Q6_Vb_vsplat_R(0x0F));
+    const HVX_Vector     v_hi = Q6_Vub_vlsr_VubR(v_qs, 4);
+    const HVX_Vector     v32  = Q6_V_vmux_QVV(q16, v_lo, Q6_V_vror_VR(v_hi, VLEN - 16));
+    return Q6_V_lo_W(Q6_Ww_vunpack_Vh(Q6_V_lo_W(Q6_Wh_vunpack_Vb(v32))));
+}
+
+static inline void hvx_dequantize_row_flat_q5_0_f32(float * restrict dst_ptr, const void * restrict src_ptr, uint32_t n) {
+    const int nb = n / QK5_0;
+    const block_q5_0 * src = (const block_q5_0 *) src_ptr;
+    const HVX_Vector v_bit_mask = hvx_vec_bit_mask_u32();
+    const HVX_Vector v_zero     = Q6_V_vzero();
+    const HVX_Vector v_16       = Q6_V_vsplat_R(16);
+
+    for (int i = 0; i < nb; i++) {
+        const HVX_Vector raw = *(const HVX_UVector *) &src[i];
+        const HVX_Vector vd  = Q6_V_lo_W(hvx_vec_f16_to_f32(hvx_vec_repl_f16(raw)));
+
+        const HVX_Vector     v_qh   = hvx_vec_repl_u32(Q6_V_vror_VR(raw, offsetof(block_q5_0, qh)));
+        const HVX_VectorPred q_zero = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(v_qh, v_bit_mask), v_zero);
+
+        // q - 16 is the nibble when the 5th bit is set, else nibble - 16
+        HVX_Vector vq = hvx_unpack_nibbles_x32_i32(Q6_V_vror_VR(raw, offsetof(block_q5_0, qs)));
+        vq = Q6_Vw_condnac_QVwVw(q_zero, vq, v_16);
+
+        hvx_vmem(dst_ptr + i * QK5_0) = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(vq), vd);
+    }
+}
+
+static inline void hvx_dequantize_row_flat_q5_1_f32(float * restrict dst_ptr, const void * restrict src_ptr, uint32_t n) {
+    const int nb = n / QK5_1;
+    const block_q5_1 * src = (const block_q5_1 *) src_ptr;
+    const HVX_Vector v_bit_mask = hvx_vec_bit_mask_u32();
+    const HVX_Vector v_zero     = Q6_V_vzero();
+    const HVX_Vector v_16       = Q6_V_vsplat_R(16);
+
+    for (int i = 0; i < nb; i++) {
+        const HVX_Vector raw = *(const HVX_UVector *) &src[i];
+        const HVX_Vector vd  = Q6_V_lo_W(hvx_vec_f16_to_f32(hvx_vec_repl_f16(raw)));
+        const HVX_Vector vm  = Q6_V_lo_W(hvx_vec_f16_to_f32(hvx_vec_repl_f16(Q6_V_vror_VR(raw, offsetof(block_q5_1, m)))));
+
+        const HVX_Vector     v_qh   = hvx_vec_repl_u32(Q6_V_vror_VR(raw, offsetof(block_q5_1, qh)));
+        const HVX_VectorPred q_zero = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(v_qh, v_bit_mask), v_zero);
+
+        HVX_Vector vq = hvx_unpack_nibbles_x32_i32(Q6_V_vror_VR(raw, offsetof(block_q5_1, qs)));
+        vq = Q6_Vw_condacc_QnVwVw(q_zero, vq, v_16);
+
+        hvx_vmem(dst_ptr + i * QK5_1) = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(vq), vd), vm);
     }
 }
 
@@ -695,6 +754,34 @@ static inline void hvx_dequantize_row_tiled_q4_k_f32(void * dst_spad, const uint
         const HVX_VectorPair p32 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(p16));
         HVX_Vector values = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(Q6_V_lo_W(p32)), scale);
         *(HVX_Vector *) dst = hvx_vec_add_f32_f32(values, offset);
+    }
+}
+
+static inline void hvx_dequantize_row_tiled_q5_0_f32(void * dst_spad, const uint8_t * src_spad, uint32_t n_k_tiles, uint32_t tile_stride, uint32_t row) {
+    const HVX_VectorPred first4  = Q6_Q_vsetq_R(4);
+    const HVX_Vector     mask_0f = Q6_Vb_vsplat_R(0x0F);
+
+    for (uint32_t k_tile = 0; k_tile < n_k_tiles; ++k_tile) {
+        const uint8_t * tile = src_spad + k_tile * tile_stride;
+        float * dst = (float *) dst_spad + k_tile * HTP_TENSOR_TILE_N_COLS;
+
+        // the plane flags a clear 5th bit: nibble | 0xF0 = q - 16
+        const HVX_Vector p5 = Q6_V_vror_VR(hvx_vmem(tile + 512), 4 * row);
+        HVX_Vector vq = Q6_V_vzero();
+        for (int i = 3; i >= 0; --i) {
+            const HVX_Vector plane = Q6_V_vror_VR(hvx_vmem(tile + i * VLEN), 4 * row);
+            const HVX_Vector hi    = Q6_V_vandor_VQR(Q6_Vub_vlsr_VubR(plane, 4), Q6_Q_vand_VR(p5, 0x01010101u << (2 * i + 1)), 0xF0F0F0F0);
+            const HVX_Vector lo    = Q6_V_vandor_VQR(Q6_V_vand_VV(plane, mask_0f), Q6_Q_vand_VR(p5, 0x01010101u << (2 * i + 0)), 0xF0F0F0F0);
+            vq = Q6_V_vmux_QVV(first4, hi, Q6_V_vror_VR(vq, VLEN - 4));
+            vq = Q6_V_vmux_QVV(first4, lo, Q6_V_vror_VR(vq, VLEN - 4));
+        }
+
+        const HVX_Vector scales = hvx_vmem(tile + 640);
+        const HVX_Vector scale_hf = hvx_vec_repl_f16(Q6_V_vror_VR(scales, 2 * row));
+        const HVX_Vector scale = Q6_V_lo_W(hvx_vec_f16_to_f32(scale_hf));
+        const HVX_VectorPair p16 = Q6_Wh_vunpack_Vb(vq);
+        const HVX_VectorPair p32 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(p16));
+        *(HVX_Vector *) dst = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(Q6_V_lo_W(p32)), scale);
     }
 }
 
