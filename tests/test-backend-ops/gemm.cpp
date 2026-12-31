@@ -946,6 +946,11 @@ struct test_out_prod : public test_case {
         return 5e-4;
     }
 
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * m * n * k * bs[0] * nr[0] * bs[1] * nr[1];
+    }
+
     test_out_prod(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
             int64_t m = 32, int64_t n = 32, int64_t k = 32,
             std::array<int64_t, 2> bs = {10, 10},
@@ -983,6 +988,7 @@ struct test_out_prod_after_mul_mat : public test_case {
     const int64_t m;
     const int64_t n;
     const int64_t k;
+    const bool trans_b;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -990,27 +996,37 @@ struct test_out_prod_after_mul_mat : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR4(type, m, n, k);
+        return VARS_TO_STR5(type, m, n, k, trans_b);
     }
 
     double max_nmse_err() override {
         return 5e-4;
     }
 
-    test_out_prod_after_mul_mat(ggml_type type, int64_t m, int64_t n, int64_t k)
-        : type(type), m(m), n(n), k(k) {}
+    test_out_prod_after_mul_mat(ggml_type type, int64_t m, int64_t n, int64_t k, bool trans_b)
+        : type(type), m(m), n(n), k(k), trans_b(trans_b) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * w = ggml_new_tensor_2d(ctx, type, m, k);
         ggml_set_name(w, "w");
 
-        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, 1);
         ggml_set_name(x, "x");
 
         ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
         ggml_set_name(mm, "mm");
 
-        ggml_tensor * out = ggml_out_prod(ctx, w, ggml_transpose(ctx, mm));
+        ggml_tensor * dy = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(dy, "dy");
+
+        // scaled down so that the shared mm term does not hide errors in single rows
+        ggml_tensor * b = ggml_transpose(ctx, ggml_add(ctx, dy, ggml_scale(ctx, mm, 1.0f / m)));
+        if (!trans_b) {
+            b = ggml_cont(ctx, b);
+        }
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_out_prod(ctx, w, b);
         ggml_set_name(out, "out");
 
         return out;
@@ -2562,9 +2578,18 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 128, 128, 128, {1, 1}, {2, 1}, false, true));
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 128, 128, 128, {1, 1}, {2, 1}, true, true));
 
-    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0}) {
-        test_cases.emplace_back(new test_out_prod_after_mul_mat(type, 256, 16, 32));
-        test_cases.emplace_back(new test_out_prod_after_mul_mat(type, 1056, 130, 200));
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_out_prod_after_mul_mat(type, 256, 16, 32, false));
+        test_cases.emplace_back(new test_out_prod_after_mul_mat(type, 1280, 130, 200, true));
+    }
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_out_prod_after_mul_mat(type, 64, 333, 130, false));
+    }
+
+    // few columns and many rows, as in the gradient of a LoRA factor
+    for (int64_t m : {1, 16, 80}) {
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, m, 333, 130, {2, 1}, {1, 1}));
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, m, 333, 130, {2, 1}, {1, 1}));
     }
 
     // ne2 sweep to cover the cublasSgemmStridedBatched path (dps2 == 1, ne2 > 1)
@@ -2585,7 +2610,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
 void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // backward pass of MUL_MAT with 512 tokens: input gradient, then the gradients of the rank 16 LoRA factors
-    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
         test_cases.emplace_back(new test_out_prod(type, GGML_TYPE_F32, 1024, 512, 1024, {1, 1}, {1, 1}, true));
     }
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 1024,   16, 512, {1, 1}, {1, 1}));

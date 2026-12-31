@@ -296,7 +296,7 @@ static std::string format_kernel_params(const htp_opnode & node) {
         snprintf(str, max_size, "nhvx %u chunk %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->chunk_elems, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_OUT_PROD) {
         const auto * kparams = node.kparams<htp_out_prod_kernel_params>();
-        snprintf(str, max_size, "nhvx %u tile %ux%u jobs %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->tile_rows,
+        snprintf(str, max_size, "%snhvx %u tile %ux%u jobs %u vtcm %u", kparams->swap ? "swap " : "", (unsigned int) kparams->n_hvx, (unsigned int) kparams->tile_rows,
                  (unsigned int) kparams->tile_cols, (unsigned int) kparams->n_jobs, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_TOP_K_MASK) {
         const auto * kparams = node.kparams<htp_top_k_mask_kernel_params>();

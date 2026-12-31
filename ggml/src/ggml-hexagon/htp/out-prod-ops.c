@@ -14,11 +14,20 @@
 #include "hvx-quant.h"
 #include "out-prod-ops.h"
 
+typedef void (*out_prod_flat_fn_t)(float * restrict dst, const void * restrict src, uint32_t n);
+typedef void (*out_prod_tiled_fn_t)(void * dst, const uint8_t * src, uint32_t n_k_tiles, uint32_t tile_stride, uint32_t row);
+
 struct htp_out_prod_context {
     struct htp_ops_context *                  octx;
     const struct htp_out_prod_kernel_params * kparams;
     struct htp_out_prod_vtcm_layout           layout;
+    out_prod_flat_fn_t                        dequant_flat;
+    out_prod_tiled_fn_t                       dequant_tiled;
     bool                                      src0_tiled;
+    uint32_t                                  tile_k;
+    uint32_t                                  tile_size;
+    uint32_t                                  tile_stride;
+    struct fastdiv_values                     div_tile_k;
     uint32_t                                  job_start;
     uint32_t                                  n_jobs;
     uint32_t                                  jobs_per_hvx;
@@ -177,18 +186,52 @@ static void __attribute__((noinline)) out_prod_widen_f16(uint8_t * restrict src0
     }
 }
 
-static void __attribute__((noinline)) out_prod_untile_f16(
+static void __attribute__((noinline)) out_prod_dequant_flat(
     uint8_t * restrict       src0,
     const uint8_t * restrict raw,
     size_t                   row_bytes,
     size_t                   raw_row_bytes,
-    uint32_t                 nvec,
-    uint32_t                 nk
+    uint32_t                 ncols,
+    uint32_t                 nk,
+    out_prod_flat_fn_t       dequant
 ) {
     for (uint32_t k = 0; k < nk; ++k) {
-        hvx_dequantize_row_tiled_f16_f32(src0 + k * row_bytes, raw + (k / HTP_TENSOR_TILE_N_ROWS) * raw_row_bytes,
-                                         nvec, HTP_TENSOR_TILE_SIZE_F16, k % HTP_TENSOR_TILE_N_ROWS);
+        dequant((float *) (src0 + k * row_bytes), raw + k * raw_row_bytes, ncols);
     }
+}
+
+static void __attribute__((noinline)) out_prod_dequant_tiled(
+    uint8_t * restrict       src0,
+    const uint8_t * restrict raw,
+    size_t                   row_bytes,
+    size_t                   raw_row_bytes,
+    uint32_t                 n_tiles,
+    uint32_t                 tile_stride,
+    uint32_t                 nk,
+    out_prod_tiled_fn_t      dequant
+) {
+    for (uint32_t k = 0; k < nk; ++k) {
+        dequant(src0 + k * row_bytes, raw + (k / HTP_TENSOR_TILE_N_ROWS) * raw_row_bytes, n_tiles, tile_stride, k % HTP_TENSOR_TILE_N_ROWS);
+    }
+}
+
+static void __attribute__((noinline)) out_prod_transpose(
+    uint8_t * restrict       dst,
+    const uint8_t * restrict src,
+    size_t                   dst_stride,
+    size_t                   src_stride,
+    uint32_t                 nrows,
+    uint32_t                 ncols
+) {
+    const HVX_Vector offsets = hvx_vec_gather_offsets_w(src_stride);
+    for (uint32_t c = 0; c < ncols; c += VLEN_FP32) {
+        for (uint32_t r = 0; r < nrows; r += VLEN_FP32) {
+            hvx_transpose_32x32_w_gather(dst + r * dst_stride + c * sizeof(float), dst_stride,
+                                         src + c * src_stride + r * sizeof(float), src_stride,
+                                         offsets, MIN(nrows - r, VLEN_FP32), MIN(ncols - c, VLEN_FP32));
+        }
+    }
+    hvx_gather_sync(dst);
 }
 
 struct out_prod_job {
@@ -197,6 +240,7 @@ struct out_prod_job {
     dma_addr_t dst;
     uint32_t   nrows;
     uint32_t   ncols;
+    uint32_t   n_tiles; // src0 tiles in ncols
 };
 
 static inline struct out_prod_job out_prod_get_job(const struct htp_out_prod_context * pctx, uint32_t ijob) {
@@ -207,7 +251,8 @@ static inline struct out_prod_job out_prod_get_job(const struct htp_out_prod_con
     const struct htp_tensor * dst  = pctx->octx->dst;
 
     const uint32_t irow  = fastdiv(ijob, &kparams->div_col_tiles);
-    const uint32_t col0  = (ijob - irow * kparams->n_col_tiles) * kparams->tile_cols;
+    const uint32_t icol  = ijob - irow * kparams->n_col_tiles;
+    const uint32_t col0  = icol * kparams->tile_cols;
     const uint32_t batch = fastdiv(irow, &kparams->div_row_tiles);
     const uint32_t row0  = (irow - batch * kparams->n_row_tiles) * kparams->tile_rows;
     const uint32_t i3    = fastdiv(batch, &kparams->div_ne2);
@@ -215,8 +260,8 @@ static inline struct out_prod_job out_prod_get_job(const struct htp_out_prod_con
     const uint32_t i02   = fastdiv(i2, &kparams->div_r2);
     const uint32_t i03   = fastdiv(i3, &kparams->div_r3);
 
-    const size_t src0_col = pctx->src0_tiled ? (size_t) (col0 / HTP_TENSOR_TILE_N_COLS) * HTP_TENSOR_TILE_SIZE_F16
-                                             : (size_t) col0 * src0->nb[0];
+    const size_t src0_col = pctx->src0_tiled ? (size_t) fastdiv(col0, &pctx->div_tile_k) * pctx->tile_size
+                                             : (size_t) htp_tensor_get_row_size(src0->type, kparams->tile_cols) * icol;
 
     struct out_prod_job job = {
         .src0  = src0->data + (size_t) i03 * src0->nb[3] + (size_t) i02 * src0->nb[2] + src0_col,
@@ -225,10 +270,12 @@ static inline struct out_prod_job out_prod_get_job(const struct htp_out_prod_con
         .nrows = MIN(kparams->tile_rows, dst->ne[1] - row0),
         .ncols = MIN(kparams->tile_cols, dst->ne[0] - col0),
     };
+    job.n_tiles = pctx->src0_tiled ? fastdiv(job.ncols, &pctx->div_tile_k) : 0;
     return job;
 }
 
-static void out_prod_push_block(
+// Returns the number of descriptors to pop
+static uint32_t out_prod_push_block(
     dma_queue *                         dma_q,
     const struct htp_out_prod_context * pctx,
     const struct out_prod_job *         job,
@@ -241,16 +288,20 @@ static void out_prod_push_block(
     const struct htp_tensor *               src0 = pctx->octx->src[0];
     const struct htp_tensor *               src1 = pctx->octx->src[1];
 
+    uint32_t n_desc = 1;
     if (pctx->src0_tiled) {
-        const size_t   ddr_stride = (size_t) (src0->ne[0] / HTP_TENSOR_TILE_N_COLS) * HTP_TENSOR_TILE_SIZE_F16;
-        const size_t   raw_stride = (size_t) (pctx->kparams->tile_cols / HTP_TENSOR_TILE_N_COLS) * HTP_TENSOR_TILE_SIZE_F16;
-        const size_t   raw_bytes  = (size_t) (job->ncols / HTP_TENSOR_TILE_N_COLS) * HTP_TENSOR_TILE_SIZE_F16;
-        const uint32_t n_tiles    = (nk + HTP_TENSOR_TILE_N_ROWS - 1) / HTP_TENSOR_TILE_N_ROWS;
-        dma_queue_push(dma_q, dma_make_data(vtcm_src0, job->src0 + (k0 / HTP_TENSOR_TILE_N_ROWS) * ddr_stride),
-                       raw_stride, ddr_stride, raw_bytes, n_tiles);
+        const size_t ddr_stride = (size_t) src0->nb[1] * HTP_TENSOR_TILE_N_ROWS;
+        dma_addr_t   tiles      = job->src0 + (k0 / HTP_TENSOR_TILE_N_ROWS) * ddr_stride;
+        for (uint32_t k = 0; k < nk; k += HTP_TENSOR_TILE_N_ROWS, ++n_desc) {
+            dma_queue_push(dma_q, dma_make_data(vtcm_src0, tiles), pctx->tile_stride, pctx->tile_size, pctx->tile_size, job->n_tiles);
+            vtcm_src0 += L->src0_raw_row_bytes;
+            tiles     += ddr_stride;
+        }
     } else {
         dma_queue_push(dma_q, dma_make_data(vtcm_src0, job->src0 + (size_t) k0 * src0->nb[1]),
-                       L->row_bytes, src0->nb[1], (size_t) job->ncols * src0->nb[0], nk);
+                       L->src0_raw_row_bytes ? L->src0_raw_row_bytes : L->row_bytes, src0->nb[1],
+                       htp_tensor_get_row_size(src0->type, job->ncols), nk);
+        n_desc++;
     }
 
     const dma_addr_t src1_data = job->src1 + (size_t) k0 * src1->nb[1];
@@ -258,6 +309,19 @@ static void out_prod_push_block(
         dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1_data), L->src1_row_bytes, src1->nb[0], nk * sizeof(float), job->nrows);
     } else {
         dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1_data), L->src1_row_bytes, src1->nb[1], job->nrows * sizeof(float), nk);
+    }
+    return n_desc;
+}
+
+static void out_prod_dequant(const struct htp_out_prod_context * pctx, const struct out_prod_job * job, uint8_t * src0, const uint8_t * raw, uint32_t nk) {
+    const struct htp_out_prod_vtcm_layout * L = &pctx->layout;
+
+    if (pctx->src0_tiled) {
+        out_prod_dequant_tiled(src0, raw, L->row_bytes, L->src0_raw_row_bytes, job->n_tiles, pctx->tile_stride, nk, pctx->dequant_tiled);
+    } else if (pctx->dequant_flat) {
+        out_prod_dequant_flat(src0, raw, L->row_bytes, L->src0_raw_row_bytes, job->ncols, nk, pctx->dequant_flat);
+    } else if (pctx->octx->src[0]->type == HTP_TYPE_F16) {
+        out_prod_widen_f16(src0, L->row_bytes, (job->ncols + VLEN_FP32 - 1) / VLEN_FP32, nk);
     }
 }
 
@@ -274,63 +338,80 @@ static void out_prod_thread(const htp_thread_t * th, unsigned int nth, unsigned 
 
     uint8_t *    vtcm       = octx->ctx->vtcm_base + ith * L->bytes_per_hvx;
     uint8_t *    vtcm_dst   = VTCM_LAYOUT_PTR(uint8_t, vtcm, L->off_dst);
+    uint8_t *    vtcm_swap  = VTCM_LAYOUT_PTR(uint8_t, vtcm, L->off_dst_swap);
     HVX_Vector * vtcm_panel = VTCM_LAYOUT_PTR(HVX_Vector, vtcm, L->off_panel);
     uint8_t *    vtcm_src0[2];
     uint8_t *    vtcm_raw[2];
     uint8_t *    vtcm_src1[2];
     for (uint32_t i = 0; i < 2; ++i) {
         vtcm_src0[i] = VTCM_LAYOUT_PTR(uint8_t, vtcm, L->off_src0 + i * L->src0_bytes);
-        vtcm_raw[i]  = pctx->src0_tiled ? VTCM_LAYOUT_PTR(uint8_t, vtcm, L->off_src0_raw + i * L->src0_raw_bytes) : vtcm_src0[i];
+        vtcm_raw[i]  = L->src0_raw_bytes ? VTCM_LAYOUT_PTR(uint8_t, vtcm, L->off_src0_raw + i * L->src0_raw_bytes) : vtcm_src0[i];
         vtcm_src1[i] = VTCM_LAYOUT_PTR(uint8_t, vtcm, L->off_src1 + i * L->src1_bytes);
     }
 
-    const uint32_t ne01          = src0->ne[1];
-    const uint32_t k_block       = kparams->k_block;
-    const size_t   raw_row_bytes = (size_t) (kparams->tile_cols / HTP_TENSOR_TILE_N_COLS) * HTP_TENSOR_TILE_SIZE_F16;
-    const size_t   r_stride      = kparams->src1_trans ? L->src1_row_bytes : sizeof(float);
-    const size_t   k_stride      = kparams->src1_trans ? sizeof(float) : L->src1_row_bytes;
+    const uint32_t ne01     = src0->ne[1];
+    const uint32_t k_block  = kparams->k_block;
+    const bool     swap     = kparams->swap;
+    const size_t   r_stride = kparams->src1_trans ? L->src1_row_bytes : sizeof(float);
+    const size_t   k_stride = kparams->src1_trans ? sizeof(float) : L->src1_row_bytes;
 
     dma_queue *               dma_q = th->dma_q;
     struct htp_thread_trace * tr    = th->trace;
 
     for (uint32_t ijob = job0; ijob < job1; ++ijob) {
         const struct out_prod_job job  = out_prod_get_job(pctx, ijob);
-        const uint32_t            nvec = (job.ncols + VLEN_FP32 - 1) / VLEN_FP32;
+        const uint32_t            nvec = ((swap ? job.nrows : job.ncols) + VLEN_FP32 - 1) / VLEN_FP32;
 
-        uint32_t k_push = 0;
+        uint32_t n_desc[2] = { 0, 0 };
+        uint32_t k_push    = 0;
         for (uint32_t i = 0; i < 2 && k_push < ne01; ++i, k_push += k_block) {
-            out_prod_push_block(dma_q, pctx, &job, vtcm_raw[i], vtcm_src1[i], k_push, MIN(k_block, ne01 - k_push));
+            n_desc[i] = out_prod_push_block(dma_q, pctx, &job, vtcm_raw[i], vtcm_src1[i], k_push, MIN(k_block, ne01 - k_push));
         }
 
-        out_prod_clear(vtcm_dst, L->row_bytes * hex_round_up(job.nrows, HTP_OUT_PROD_MR));
+        if (swap) {
+            out_prod_clear(vtcm_swap, L->src1_row_bytes * hex_round_up(job.ncols, HTP_OUT_PROD_MR));
+        } else {
+            out_prod_clear(vtcm_dst, L->row_bytes * hex_round_up(job.nrows, HTP_OUT_PROD_MR));
+        }
 
         uint32_t slot = 0;
         for (uint32_t k0 = 0; k0 < ne01; k0 += k_block, slot ^= 1) {
             const uint32_t nk = MIN(k_block, ne01 - k0);
 
-            dma_queue_pop(dma_q);
-            dma_queue_pop(dma_q);
+            for (uint32_t i = 0; i < n_desc[slot]; ++i) {
+                dma_queue_pop(dma_q);
+            }
 
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ijob);
 
-            uint8_t * a = vtcm_src0[slot];
-            if (pctx->src0_tiled) {
-                out_prod_untile_f16(a, vtcm_raw[slot], L->row_bytes, raw_row_bytes, nvec, nk);
-            } else if (src0->type == HTP_TYPE_F16) {
-                out_prod_widen_f16(a, L->row_bytes, nvec, nk);
-            }
+            const uint8_t * a = vtcm_src0[slot];
+            const uint8_t * b = vtcm_src1[slot];
+            out_prod_dequant(pctx, &job, vtcm_src0[slot], vtcm_raw[slot], nk);
 
-            for (uint32_t r = 0; r < job.nrows; r += HTP_OUT_PROD_MR) {
-                out_prod_pack_panel(vtcm_panel, vtcm_src1[slot] + r * r_stride, r_stride, k_stride, job.nrows - r, nk);
-                out_prod_panel_f32(vtcm_dst + r * L->row_bytes, a, vtcm_panel, L->row_bytes, nvec, nk);
+            if (swap) {
+                for (uint32_t c = 0; c < job.ncols; c += HTP_OUT_PROD_MR) {
+                    out_prod_pack_panel(vtcm_panel, a + c * sizeof(float), sizeof(float), L->row_bytes, job.ncols - c, nk);
+                    out_prod_panel_f32(vtcm_swap + c * L->src1_row_bytes, b, vtcm_panel, L->src1_row_bytes, nvec, nk);
+                }
+            } else {
+                for (uint32_t r = 0; r < job.nrows; r += HTP_OUT_PROD_MR) {
+                    out_prod_pack_panel(vtcm_panel, b + r * r_stride, r_stride, k_stride, job.nrows - r, nk);
+                    out_prod_panel_f32(vtcm_dst + r * L->row_bytes, a, vtcm_panel, L->row_bytes, nvec, nk);
+                }
             }
 
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) ijob);
 
             if (k_push < ne01) {
-                out_prod_push_block(dma_q, pctx, &job, vtcm_raw[slot], vtcm_src1[slot], k_push, MIN(k_block, ne01 - k_push));
+                n_desc[slot] = out_prod_push_block(dma_q, pctx, &job, vtcm_raw[slot], vtcm_src1[slot], k_push, MIN(k_block, ne01 - k_push));
                 k_push += k_block;
             }
+        }
+
+        if (swap) {
+            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) ijob);
+            out_prod_transpose(vtcm_dst, vtcm_swap, L->row_bytes, L->src1_row_bytes, job.nrows, job.ncols);
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) ijob);
         }
 
         dma_queue_push(dma_q, dma_make_data(job.dst, vtcm_dst), dst->nb[1], L->row_bytes, job.ncols * sizeof(float), job.nrows);
@@ -346,7 +427,7 @@ int op_out_prod(struct htp_ops_context * octx) {
     const struct htp_tensor *                 dst     = octx->dst;
     const struct htp_out_prod_kernel_params * kparams = (const struct htp_out_prod_kernel_params *) octx->kernel_params;
 
-    if ((src0->type != HTP_TYPE_F32 && src0->type != HTP_TYPE_F16) || src1->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32) {
+    if (src1->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32) {
         return HTP_STATUS_NO_SUPPORT;
     }
 
@@ -357,6 +438,37 @@ int op_out_prod(struct htp_ops_context * octx) {
         .job_start  = 0,
         .n_jobs     = kparams->n_jobs,
     };
+
+    if (pctx.src0_tiled) {
+        switch (src0->type) {
+            case HTP_TYPE_F16:  pctx.dequant_tiled = hvx_dequantize_row_tiled_f16_f32;  break;
+            case HTP_TYPE_Q1_0: pctx.dequant_tiled = hvx_dequantize_row_tiled_q1_0_f32; break;
+            case HTP_TYPE_Q2_0: pctx.dequant_tiled = hvx_dequantize_row_tiled_q2_0_f32; break;
+            case HTP_TYPE_Q4_0: pctx.dequant_tiled = hvx_dequantize_row_tiled_q4_0_f32; break;
+            case HTP_TYPE_Q8_0: pctx.dequant_tiled = hvx_dequantize_row_tiled_q8_0_f32; break;
+            case HTP_TYPE_Q4_K: pctx.dequant_tiled = hvx_dequantize_row_tiled_q4_k_f32; break;
+            case HTP_TYPE_Q5_K: pctx.dequant_tiled = hvx_dequantize_row_tiled_q5_k_f32; break;
+            case HTP_TYPE_Q6_K: pctx.dequant_tiled = hvx_dequantize_row_tiled_q6_k_f32; break;
+            default:            return HTP_STATUS_NO_SUPPORT;
+        }
+        pctx.tile_k      = htp_tensor_get_tile_k(src0->type);
+        pctx.tile_size   = htp_tensor_get_tile_size(src0->type);
+        pctx.tile_stride = htp_tensor_get_tile_padded_size(src0->type);
+        pctx.div_tile_k  = init_fastdiv_values(pctx.tile_k);
+    } else {
+        switch (src0->type) {
+            case HTP_TYPE_F32:
+            case HTP_TYPE_F16:  break;
+            case HTP_TYPE_Q1_0: pctx.dequant_flat = hvx_dequantize_row_flat_q1_0_f32; break;
+            case HTP_TYPE_Q2_0: pctx.dequant_flat = hvx_dequantize_row_flat_q2_0_f32; break;
+            case HTP_TYPE_Q4_0: pctx.dequant_flat = hvx_dequantize_row_flat_q4_0_f32; break;
+            case HTP_TYPE_Q8_0: pctx.dequant_flat = hvx_dequantize_row_flat_q8_0_f32; break;
+            case HTP_TYPE_Q4_K: pctx.dequant_flat = hvx_dequantize_row_flat_q4_k_f32; break;
+            case HTP_TYPE_Q5_K: pctx.dequant_flat = hvx_dequantize_row_flat_q5_k_f32; break;
+            case HTP_TYPE_Q6_K: pctx.dequant_flat = hvx_dequantize_row_flat_q6_k_f32; break;
+            default:            return HTP_STATUS_NO_SUPPORT;
+        }
+    }
 
     if (octx->ctx->mdev.count > 1) {
         const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(kparams->n_jobs, 1, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
@@ -372,7 +484,8 @@ int op_out_prod(struct htp_ops_context * octx) {
         return HTP_STATUS_INVAL_PARAMS;
     }
 
-    htp_out_prod_vtcm_layout_build(&pctx.layout, kparams->tile_rows, kparams->tile_cols, kparams->k_block, pctx.src0_tiled, kparams->src1_trans);
+    htp_out_prod_vtcm_layout_build(&pctx.layout, kparams->tile_rows, kparams->tile_cols, kparams->k_block,
+                                   src0->type, pctx.src0_tiled, kparams->src1_trans, kparams->swap);
     pctx.jobs_per_hvx = fastdiv(pctx.n_jobs + octx->n_hvx - 1, &octx->n_hvx_div);
 
     work_queue_run(octx->ctx->hvx_queue, out_prod_thread, &pctx, octx->n_hvx);
