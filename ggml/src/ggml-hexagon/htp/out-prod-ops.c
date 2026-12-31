@@ -431,6 +431,10 @@ int op_out_prod(struct htp_ops_context * octx) {
         return HTP_STATUS_NO_SUPPORT;
     }
 
+    if (kparams->hmx) {
+        return hmx_f16_out_prod(octx);
+    }
+
     struct htp_out_prod_context pctx = {
         .octx       = octx,
         .kparams    = kparams,

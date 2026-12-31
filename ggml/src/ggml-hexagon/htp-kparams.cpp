@@ -4527,6 +4527,72 @@ static bool htp_kparams_solve_cumsum(
     return true;
 }
 
+// Tile size for HMX: all the src1 rows if possible, so that src0 is converted one time only
+static bool htp_out_prod_solve_hmx(
+    const struct ggml_hexagon_session * sess,
+    int src0_type,
+    bool src0_tiled,
+    bool src1_trans,
+    uint32_t ne0,
+    uint32_t ne1,
+    uint32_t nk,
+    struct htp_out_prod_kernel_params * kparams
+) {
+    if (htp_session_n_hmx(sess) == 0 || opt_mm_select < 2) {
+        return false;
+    }
+    // the flat quantized types have no fp16 conversion
+    if (src0_type != GGML_TYPE_F32 && src0_type != GGML_TYPE_F16 && !src0_tiled) {
+        return false;
+    }
+    // HVX is faster for small sizes, limits measured on v75
+    if (nk < 32 || ne0 < 16 || ne1 < 16 || (uint64_t) ne0 * ne1 * nk < 64 * 1024) {
+        return false;
+    }
+
+    const size_t   vtcm_size = htp_session_vtcm_size(sess);
+    const uint32_t n_hvx     = htp_session_n_hvx(sess);
+    const uint32_t col_align = htp_tensor_get_tile_k(src0_type);
+    const uint32_t max_cols  = hex_round_up(ne0, col_align);
+
+    // 4 column tiles keep DMA, HVX and HMX busy at the same time
+    uint32_t tile_rows = hex_round_up(ne1, 32);
+    uint32_t tile_cols = (std::min)(max_cols, (std::min)((std::max)((uint32_t) hex_round_up((ne0 + 3) / 4, col_align), 128u), 512u));
+    // wide DMA transfers are faster, but each thread needs two of them
+    uint32_t act_tiles = 1;
+    while (!src1_trans && act_tiles < 4 && tile_rows >= 4 * act_tiles * 32 * n_hvx) {
+        act_tiles *= 2;
+    }
+
+    struct htp_out_prod_hmx_vtcm_layout layout;
+    while (true) {
+        htp_out_prod_hmx_vtcm_layout_build(&layout, tile_rows, tile_cols, nk, src0_type, src0_tiled, src1_trans, act_tiles, n_hvx);
+        if (layout.total_bytes <= vtcm_size) {
+            break;
+        }
+        if (act_tiles > 1) {
+            act_tiles /= 2;
+        } else if (tile_cols > 128) {
+            tile_cols = hex_round_up(tile_cols / 2, col_align);
+        } else if (tile_rows > 128) {
+            tile_rows = hex_round_up(tile_rows / 2, 32);
+        } else {
+            return false;
+        }
+    }
+
+    kparams->hmx         = 1;
+    kparams->n_hvx       = n_hvx;
+    kparams->tile_rows   = tile_rows;
+    kparams->tile_cols   = tile_cols;
+    kparams->act_tiles   = act_tiles;
+    kparams->n_row_tiles = (ne1 + tile_rows - 1) / tile_rows;
+    kparams->n_col_tiles = (ne0 + tile_cols - 1) / tile_cols;
+    kparams->src1_trans  = src1_trans;
+    kparams->vtcm_size   = (uint32_t) layout.total_bytes;
+    return true;
+}
+
 static bool htp_kparams_solve_out_prod(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * op,
@@ -4571,6 +4637,14 @@ static bool htp_kparams_solve_out_prod(
     const bool     src1_trans = src1->nb[0] != sizeof(float);
     const uint32_t ne0        = (uint32_t) dst->ne[0];
     const uint32_t ne1        = (uint32_t) dst->ne[1];
+    kparams->div_r2 = init_fastdiv_values((uint32_t) (dst->ne[2] / src0->ne[2]));
+    kparams->div_r3 = init_fastdiv_values((uint32_t) (dst->ne[3] / src0->ne[3]));
+
+    if (htp_out_prod_solve_hmx(sess, src0_type, src0_tiled, src1_trans, ne0, ne1, (uint32_t) src0->ne[1], kparams)) {
+        kparams->n_jobs = (uint32_t) (dst->ne[2] * dst->ne[3]) * kparams->n_row_tiles * kparams->n_col_tiles;
+        return true;
+    }
+
     // with few columns the vectors are better used along the rows, limit measured on v75
     const bool     swap       = !src1_trans && 4 * ne0 < ne1;
     const uint32_t row_align  = swap ? 32 : HTP_OUT_PROD_MR;
@@ -4626,8 +4700,6 @@ static bool htp_kparams_solve_out_prod(
     kparams->div_col_tiles = init_fastdiv_values(n_col_tiles);
     kparams->div_row_tiles = init_fastdiv_values(n_row_tiles);
     kparams->div_ne2       = init_fastdiv_values((uint32_t) dst->ne[2]);
-    kparams->div_r2        = init_fastdiv_values((uint32_t) (dst->ne[2] / src0->ne[2]));
-    kparams->div_r3        = init_fastdiv_values((uint32_t) (dst->ne[3] / src0->ne[3]));
 
     return true;
 }

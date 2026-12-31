@@ -339,6 +339,11 @@ static inline tiled_dequant_task_fn_t hmx_f16_get_dequant_worker_fn(int weight_t
     }
 }
 
+void hmx_f16_dequant_tiles(int weight_type, __fp16 * dst, const uint8_t * src, uint32_t n_tiles) {
+    const tiled_dequantize_state_t state = { .dst = dst, .src = src };
+    hmx_f16_get_dequant_worker_fn(weight_type, true)(&state, 0, n_tiles);
+}
+
 static inline tiled_dequant_task_fn_t hmx_f16_get_dequant_scaled_worker_fn(int weight_type) {
     switch (weight_type) {
         case HTP_TYPE_NVFP4:   return dequantize_tiled_weight_to_fp16_task_nvfp4_scaled;

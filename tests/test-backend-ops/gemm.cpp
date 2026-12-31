@@ -1003,6 +1003,11 @@ struct test_out_prod_after_mul_mat : public test_case {
         return 5e-4;
     }
 
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * m * n * k;
+    }
+
     test_out_prod_after_mul_mat(ggml_type type, int64_t m, int64_t n, int64_t k, bool trans_b)
         : type(type), m(m), n(n), k(k), trans_b(trans_b) {}
 
@@ -2592,6 +2597,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, m, 333, 130, {2, 1}, {1, 1}));
     }
 
+    // sizes that are not a multiple of 32, with a broadcast of a for F32
+    for (bool trans_b : {false, true}) {
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,  333,  77,  101, {2, 1}, {2, 1}, trans_b));
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32,  333,  77,  101, {2, 1}, {1, 1}, trans_b));
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 1056, 999, 1100, {1, 1}, {1, 1}, trans_b));
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 1056, 999, 1100, {1, 1}, {1, 1}, trans_b));
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,   64, 4096, 1100, {1, 1}, {1, 1}, trans_b));
+    }
+
     // ne2 sweep to cover the cublasSgemmStridedBatched path (dps2 == 1, ne2 > 1)
     for (int64_t ne2 : {1, 8, 16, 32}) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,
@@ -2612,6 +2626,7 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // backward pass of MUL_MAT with 512 tokens: input gradient, then the gradients of the rank 16 LoRA factors
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
         test_cases.emplace_back(new test_out_prod(type, GGML_TYPE_F32, 1024, 512, 1024, {1, 1}, {1, 1}, true));
+        test_cases.emplace_back(new test_out_prod_after_mul_mat(type, 1024, 512, 1024, true));
     }
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 1024,   16, 512, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,   16, 1024, 512, {1, 1}, {1, 1}));

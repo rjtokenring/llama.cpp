@@ -22,4 +22,7 @@ int hmx_f16_mm_id_2d(
         const struct htp_mm_kernel_params * kparams,
         const hmx_mm_id_2d_params_t * p);
 
+// Dequantize weight tiles to fp16 tiles, both are in VTCM and the weight tiles are padded
+void hmx_f16_dequant_tiles(int weight_type, __fp16 * dst, const uint8_t * src, uint32_t n_tiles);
+
 #endif // HTP_MATMUL_HMX_F16_H
