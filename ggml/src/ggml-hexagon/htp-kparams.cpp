@@ -51,6 +51,7 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_ROPE:            return HTP_OP_ROPE;
         case GGML_OP_REPEAT:          return HTP_OP_REPEAT;
         case GGML_OP_CUMSUM:          return HTP_OP_CUMSUM;
+        case GGML_OP_OUT_PROD:        return HTP_OP_OUT_PROD;
         case GGML_OP_TOP_K_MASK:      return HTP_OP_TOP_K_MASK;
         case GGML_OP_FILL:            return HTP_OP_FILL;
         case GGML_OP_DIAG:            return HTP_OP_DIAG;
@@ -4526,6 +4527,91 @@ static bool htp_kparams_solve_cumsum(
     return true;
 }
 
+static bool htp_kparams_solve_out_prod(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op,
+    struct htp_out_prod_kernel_params * kparams
+) {
+    memset(kparams, 0, sizeof(*kparams));
+
+    const struct ggml_tensor * src0 = op->src[0];
+    const struct ggml_tensor * src1 = op->src[1];
+    const struct ggml_tensor * dst  = op;
+
+    if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // same rule as the CPU backend
+    if (src0->type == GGML_TYPE_F16 && (src0->ne[2] != src1->ne[2] || src0->ne[3] != src1->ne[3])) {
+        return false;
+    }
+    if (src0->nb[0] != ggml_type_size(src0->type) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (src1->nb[0] != sizeof(float) && src1->nb[1] != sizeof(float)) {
+        return false;
+    }
+
+    const bool     src0_tiled = ggml_hexagon_tensor_is_tiled(src0);
+    const bool     src1_trans = src1->nb[0] != sizeof(float);
+    const uint32_t ne0        = (uint32_t) dst->ne[0];
+    const uint32_t ne1        = (uint32_t) dst->ne[1];
+    const uint32_t n_batches  = (uint32_t) (dst->ne[2] * dst->ne[3]);
+    const uint32_t k_block    = (std::min)((uint32_t) hex_round_up((uint32_t) src0->ne[1], HTP_TENSOR_TILE_N_ROWS), 64u);
+    const size_t   vtcm_size  = htp_session_vtcm_size(sess);
+
+    uint32_t n_hvx     = htp_session_n_hvx(sess);
+    uint32_t tile_rows = hex_round_up(ne1, HTP_OUT_PROD_MR);
+    uint32_t tile_cols = hex_round_up(ne0, HTP_TENSOR_TILE_N_COLS);
+    uint32_t n_row_tiles, n_col_tiles, n_jobs;
+
+    // Halve the tile until it fits in VTCM and there is a job for each thread
+    struct htp_out_prod_vtcm_layout layout;
+    while (true) {
+        n_row_tiles = (ne1 + tile_rows - 1) / tile_rows;
+        n_col_tiles = (ne0 + tile_cols - 1) / tile_cols;
+        n_jobs      = n_batches * n_row_tiles * n_col_tiles;
+
+        htp_out_prod_vtcm_layout_build(&layout, tile_rows, tile_cols, k_block, src0_tiled, src1_trans);
+        const bool fits      = layout.bytes_per_hvx * n_hvx <= vtcm_size;
+        const bool can_split = tile_rows > HTP_OUT_PROD_MR || tile_cols > HTP_TENSOR_TILE_N_COLS;
+
+        if (fits && (n_jobs >= n_hvx || !can_split)) {
+            break;
+        }
+        if (!can_split) {
+            if (n_hvx == 1) {
+                return false;
+            }
+            n_hvx--;
+        } else if (tile_rows == HTP_OUT_PROD_MR || (tile_cols > HTP_TENSOR_TILE_N_COLS && tile_cols > 4 * tile_rows)) {
+            // More row tiles read src0 more times, more column tiles splat src1 more times
+            tile_cols = hex_round_up(tile_cols / 2, HTP_TENSOR_TILE_N_COLS);
+        } else {
+            tile_rows = hex_round_up(tile_rows / 2, HTP_OUT_PROD_MR);
+        }
+    }
+
+    n_hvx = (std::min)(n_hvx, n_jobs);
+
+    kparams->n_hvx         = n_hvx;
+    kparams->n_jobs        = n_jobs;
+    kparams->tile_rows     = tile_rows;
+    kparams->tile_cols     = tile_cols;
+    kparams->k_block       = k_block;
+    kparams->n_row_tiles   = n_row_tiles;
+    kparams->n_col_tiles   = n_col_tiles;
+    kparams->src1_trans    = src1_trans;
+    kparams->vtcm_size     = (uint32_t) (layout.bytes_per_hvx * n_hvx);
+    kparams->div_col_tiles = init_fastdiv_values(n_col_tiles);
+    kparams->div_row_tiles = init_fastdiv_values(n_row_tiles);
+    kparams->div_ne2       = init_fastdiv_values((uint32_t) dst->ne[2]);
+    kparams->div_r2        = init_fastdiv_values((uint32_t) (dst->ne[2] / src0->ne[2]));
+    kparams->div_r3        = init_fastdiv_values((uint32_t) (dst->ne[3] / src0->ne[3]));
+
+    return true;
+}
+
 // Shrink until the layout fits: halve tile_cols down to 1024 columns, then drop threads. False below the VTCM floor.
 static bool htp_top_k_mask_search(struct htp_top_k_mask_vtcm_layout * L, const struct htp_top_k_mask_shape * S, uint32_t kernel_type,
                                   size_t vtcm_size, uint32_t * n_hvx, uint32_t * tile_cols) {
@@ -6914,6 +7000,9 @@ bool htp_kparams_solve(
 
         case HTP_OP_CUMSUM:
             return htp_kparams_invoke<htp_kparams_solve_cumsum>(sess, op, kparams);
+
+        case HTP_OP_OUT_PROD:
+            return htp_kparams_invoke<htp_kparams_solve_out_prod>(sess, op, kparams);
 
         case HTP_OP_TOP_K_MASK:
             return htp_kparams_invoke<htp_kparams_solve_top_k_mask>(sess, op, kparams);
