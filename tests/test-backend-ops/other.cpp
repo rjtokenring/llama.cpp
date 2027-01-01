@@ -1530,6 +1530,13 @@ struct test_silu_back : public test_case {
         return out;
     }
 
+    void initialize_tensors(ggml_context * ctx) override {
+        // out of [-1, 1] the two factors of the derivative are not close to constant
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -20.0f, 20.0f);
+        }
+    }
+
     bool grad_precise() override {
         return true;
     }
@@ -4717,6 +4724,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_scale(GGML_TYPE_BF16, {10, 10, 10, 10}, 2.0f, 1.0f, true, 1)); // view test, inplace
     test_cases.emplace_back(new test_scale(GGML_TYPE_F16, {10, 10, 10, 10}, 2.0f, 1.0f, false, 1));
     test_cases.emplace_back(new test_silu_back());
+    test_cases.emplace_back(new test_silu_back(GGML_TYPE_F32, { 1, 3, 1, 1 }));
+    test_cases.emplace_back(new test_silu_back(GGML_TYPE_F32, { 1057, 37, 3, 1 }));
     test_cases.emplace_back(new test_sigmoid_back());
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
@@ -5241,6 +5250,9 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_opt_step_sgd(GGML_TYPE_F32, ne));
     }
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {65536, 64, 1, 1}));
+    test_cases.emplace_back(new test_silu_back(GGML_TYPE_F32, {3072, 256, 1, 1}));
+    test_cases.emplace_back(new test_rms_norm_back(GGML_TYPE_F32, {1024, 256, 1, 1}));
+    test_cases.emplace_back(new test_rms_norm_back(GGML_TYPE_F32, {128, 16, 256, 1}));
     test_cases.emplace_back(new test_cross_entropy_loss_back(GGML_TYPE_F32, {65536, 64, 1, 1}));
 
     test_cases.emplace_back(new test_timestep_embedding());

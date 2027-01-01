@@ -18,6 +18,7 @@
 #include "htp/matmul-ops.h"
 #include "htp/opt-step-ops.h"
 #include "htp/cross-entropy-ops.h"
+#include "htp/unary-back-ops.h"
 #include "htp/out-prod-ops.h"
 #include "htp/pad-ops.h"
 #include "htp/repeat-ops.h"
@@ -306,6 +307,9 @@ static std::string format_kernel_params(const htp_opnode & node) {
     } else if (node.opcode == HTP_OP_CROSS_ENTROPY_LOSS || node.opcode == HTP_OP_CROSS_ENTROPY_LOSS_BACK) {
         const auto * kparams = node.kparams<htp_cross_entropy_kernel_params>();
         snprintf(str, max_size, "nhvx %u chunk %u x%u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->chunk_elems, (unsigned int) kparams->n_chunks, (unsigned int) kparams->vtcm_size);
+    } else if (node.opcode == HTP_OP_SILU_BACK || node.opcode == HTP_OP_RMS_NORM_BACK) {
+        const auto * kparams = node.kparams<htp_unary_back_kernel_params>();
+        snprintf(str, max_size, "nhvx %u block %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->block_rows, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_TOP_K_MASK) {
         const auto * kparams = node.kparams<htp_top_k_mask_kernel_params>();
         const char * ktype_str = "?";

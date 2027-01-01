@@ -56,6 +56,8 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_OPT_STEP_SGD:    return HTP_OP_OPT_STEP_SGD;
         case GGML_OP_CROSS_ENTROPY_LOSS:      return HTP_OP_CROSS_ENTROPY_LOSS;
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK: return HTP_OP_CROSS_ENTROPY_LOSS_BACK;
+        case GGML_OP_SILU_BACK:       return HTP_OP_SILU_BACK;
+        case GGML_OP_RMS_NORM_BACK:   return HTP_OP_RMS_NORM_BACK;
         case GGML_OP_TOP_K_MASK:      return HTP_OP_TOP_K_MASK;
         case GGML_OP_FILL:            return HTP_OP_FILL;
         case GGML_OP_DIAG:            return HTP_OP_DIAG;
@@ -4615,6 +4617,45 @@ static bool htp_kparams_solve_cross_entropy(
     return false;
 }
 
+static bool htp_kparams_solve_unary_back(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op,
+    struct htp_unary_back_kernel_params * kparams
+) {
+    memset(kparams, 0, sizeof(*kparams));
+
+    for (const struct ggml_tensor * t : { (const struct ggml_tensor *) op, (const struct ggml_tensor *) op->src[0], (const struct ggml_tensor *) op->src[1] }) {
+        // the rows can have a gap, but with the same stride in all the tensor
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || !ggml_is_contiguous_1(t) || !ggml_are_same_shape(t, op)) {
+            return false;
+        }
+    }
+
+    const int64_t nr = ggml_nrows(op);
+    if (nr > INT32_MAX) {
+        return false;
+    }
+    if (op->op == GGML_OP_RMS_NORM_BACK) {
+        memcpy(&kparams->eps, op->op_params, sizeof(float));
+    }
+
+    // small blocks keep the DMA busy
+    const uint32_t block_bytes = 32 * 1024;
+
+    struct htp_unary_back_vtcm_layout layout;
+    for (uint32_t n_hvx = (std::min)(htp_session_n_hvx(sess), (uint32_t) nr); n_hvx > 0; --n_hvx) {
+        htp_unary_back_vtcm_layout_build(&layout, (uint32_t) op->ne[0], 1, n_hvx);
+        if (layout.total_bytes <= htp_session_vtcm_size(sess)) {
+            const uint32_t max_rows = (uint32_t) (std::min)((size_t) ((nr + n_hvx - 1) / n_hvx), htp_session_vtcm_size(sess) / layout.total_bytes);
+            kparams->n_hvx      = n_hvx;
+            kparams->block_rows = (std::min)(max_rows, (std::max)(1u, (uint32_t) (block_bytes / layout.row_bytes)));
+            kparams->vtcm_size  = (uint32_t) layout.total_bytes * kparams->block_rows;
+            return true;
+        }
+    }
+    return false;
+}
+
 // Tile size for HMX: all the src1 rows if possible, so that src0 is converted one time only
 static bool htp_out_prod_solve_hmx(
     const struct ggml_hexagon_session * sess,
@@ -7222,6 +7263,10 @@ bool htp_kparams_solve(
         case HTP_OP_CROSS_ENTROPY_LOSS:
         case HTP_OP_CROSS_ENTROPY_LOSS_BACK:
             return htp_kparams_invoke<htp_kparams_solve_cross_entropy>(sess, op, kparams);
+
+        case HTP_OP_SILU_BACK:
+        case HTP_OP_RMS_NORM_BACK:
+            return htp_kparams_invoke<htp_kparams_solve_unary_back>(sess, op, kparams);
 
         case HTP_OP_TOP_K_MASK:
             return htp_kparams_invoke<htp_kparams_solve_top_k_mask>(sess, op, kparams);
