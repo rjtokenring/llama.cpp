@@ -136,6 +136,8 @@ enum htp_op_code {
     HTP_OP_MUL_MAT_NX_GLU,
     HTP_OP_MUL_ID,
     HTP_OP_OUT_PROD,
+    HTP_OP_OPT_STEP_ADAMW,
+    HTP_OP_OPT_STEP_SGD,
     HTP_OP_INVALID
 };
 

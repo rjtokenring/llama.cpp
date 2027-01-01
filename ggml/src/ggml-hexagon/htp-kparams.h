@@ -22,6 +22,7 @@
 #include "htp/im2col-ops.h"
 #include "htp/lightning-indexer-ops.h"
 #include "htp/matmul-ops.h"
+#include "htp/opt-step-ops.h"
 #include "htp/out-prod-ops.h"
 #include "htp/pad-ops.h"
 #include "htp/pool-ops.h"

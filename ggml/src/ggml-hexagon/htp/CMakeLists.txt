@@ -43,6 +43,7 @@ add_library(${HTP_LIB} SHARED
     ssm-scan-ops.c
     cumsum-ops.c
     out-prod-ops.c
+    opt-step-ops.c
     out-prod-hmx-f16.c
     top-k-mask-ops.c
     fill-ops.c

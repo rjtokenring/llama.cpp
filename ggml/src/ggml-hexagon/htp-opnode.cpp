@@ -16,6 +16,7 @@
 #include "htp/im2col-ops.h"
 #include "htp/lightning-indexer-ops.h"
 #include "htp/matmul-ops.h"
+#include "htp/opt-step-ops.h"
 #include "htp/out-prod-ops.h"
 #include "htp/pad-ops.h"
 #include "htp/repeat-ops.h"
@@ -298,6 +299,9 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const auto * kparams = node.kparams<htp_out_prod_kernel_params>();
         snprintf(str, max_size, "%snhvx %u tile %ux%u jobs %u vtcm %u", kparams->hmx ? "hmx-f16 " : kparams->swap ? "swap " : "", (unsigned int) kparams->n_hvx, (unsigned int) kparams->tile_rows,
                  (unsigned int) kparams->tile_cols, (unsigned int) kparams->n_jobs, (unsigned int) kparams->vtcm_size);
+    } else if (node.opcode == HTP_OP_OPT_STEP_ADAMW || node.opcode == HTP_OP_OPT_STEP_SGD) {
+        const auto * kparams = node.kparams<htp_opt_step_kernel_params>();
+        snprintf(str, max_size, "nhvx %u chunk %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->chunk_elems, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_TOP_K_MASK) {
         const auto * kparams = node.kparams<htp_top_k_mask_kernel_params>();
         const char * ktype_str = "?";

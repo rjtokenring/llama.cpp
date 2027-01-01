@@ -3176,14 +3176,15 @@ struct test_cross_entropy_loss_back : public test_case {
 struct test_opt_step_adamw : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
+    const int n_steps; // each step reads the weight and the momenta written by the step before
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return VARS_TO_STR3(type, ne, n_steps);
     }
 
     test_opt_step_adamw(ggml_type type = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {10, 5, 4, 3})
-        : type(type), ne(ne) {}
+            std::array<int64_t, 4> ne = {10, 5, 4, 3}, int n_steps = 1)
+        : type(type), ne(ne), n_steps(n_steps) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
@@ -3203,6 +3204,9 @@ struct test_opt_step_adamw : public test_case {
         ggml_set_name(adamw_params, "adamw_params");
 
         ggml_tensor * out = ggml_opt_step_adamw(ctx, a, grad, grad_m, grad_v, adamw_params);
+        for (int i = 1; i < n_steps; ++i) {
+            out = ggml_opt_step_adamw(ctx, a, ggml_mul(ctx, grad, out), grad_m, grad_v, adamw_params);
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -3216,6 +3220,34 @@ struct test_opt_step_adamw : public test_case {
 
     bool grad_precise() override {
         return true;
+    }
+};
+
+// First step of GGML_OP_OPT_STEP_ADAMW with the default parameters: the momenta are zero and some gradients are zero or very small
+struct test_opt_step_adamw_first : public test_opt_step_adamw {
+    using test_opt_step_adamw::test_opt_step_adamw;
+
+    std::string vars() override {
+        return test_opt_step_adamw::vars() + ",first=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "adamw_params") == 0) {
+                const float params[7] = {1e-3f, 0.9f, 0.999f, 1e-8f, 0.0f, 1.0f/(1.0f - 0.9f), 1.0f/(1.0f - 0.999f)};
+                ggml_backend_tensor_set(t, params, 0, sizeof(params));
+            } else if (strcmp(t->name, "grad") == 0) {
+                std::vector<float> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = i % 3 == 0 ? 0.0f : (i % 2 ? 1.0f : -1.0f) * powf(10.0f, -(float) (i % 11));
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "a") == 0) {
+                init_tensor_uniform(t, -1e-3f, 1e-3f);
+            } else {
+                init_tensor_uniform(t, 0.0f, 0.0f);
+            }
+        }
     }
 };
 
@@ -3256,6 +3288,52 @@ struct test_opt_step_sgd : public test_case {
 
     bool grad_precise() override {
         return true;
+    }
+};
+
+// GGML_OP_OPT_STEP_SGD on a weight also used by GGML_OP_MUL_MAT, as in a training graph.
+// A backend that changes the weight layout in place for mul_mat must not do it for a trained weight.
+struct test_opt_step_after_mul_mat : public test_case {
+    const int64_t n;
+    const int64_t m;
+
+    std::string vars() override { return VARS_TO_STR2(n, m); }
+
+    test_opt_step_after_mul_mat(int64_t n, int64_t m) : n(n), m(m) {}
+
+    // low enough to find a weight rounded to F16
+    double max_nmse_err() override {
+        return 1e-8;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, m);
+        ggml_set_param(w);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+        ggml_set_name(mm, "mm");
+
+        ggml_tensor * grad = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, m);
+        ggml_set_name(grad, "grad");
+
+        ggml_tensor * sgd_params = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2);
+        ggml_set_name(sgd_params, "sgd_params");
+
+        // scaled down so that the mul_mat error does not count
+        ggml_tensor * out = ggml_opt_step_sgd(ctx, w, ggml_add(ctx, grad, ggml_scale(ctx, ggml_transpose(ctx, mm), 1e-4f / n)), sgd_params);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, 0.0f, 1.0f);
+        }
     }
 };
 
@@ -5123,6 +5201,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 
     test_cases.emplace_back(new test_opt_step_adamw(GGML_TYPE_F32, {10, 5, 4, 3}));
     test_cases.emplace_back(new test_opt_step_sgd(GGML_TYPE_F32, {10, 5, 4, 3}));
+    for (std::array<int64_t, 4> ne : {std::array<int64_t, 4>{1, 1, 1, 1}, {33, 31, 1, 1}, {1031, 131, 1, 1}}) {
+        test_cases.emplace_back(new test_opt_step_adamw(GGML_TYPE_F32, ne, 2));
+        test_cases.emplace_back(new test_opt_step_adamw_first(GGML_TYPE_F32, ne));
+        test_cases.emplace_back(new test_opt_step_sgd(GGML_TYPE_F32, ne));
+    }
+    test_cases.emplace_back(new test_opt_step_after_mul_mat(64, 48));
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging
@@ -5138,6 +5222,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 #endif
 
 void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
+
+    // a rank 16 LoRA factor and a full weight
+    for (std::array<int64_t, 4> ne : {std::array<int64_t, 4>{16, 1024, 1, 1}, {1024, 3072, 1, 1}}) {
+        test_cases.emplace_back(new test_opt_step_adamw(GGML_TYPE_F32, ne));
+        test_cases.emplace_back(new test_opt_step_sgd(GGML_TYPE_F32, ne));
+    }
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));

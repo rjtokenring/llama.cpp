@@ -1057,6 +1057,10 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_OUT_PROD:
             return op_out_prod(octx);
 
+        case HTP_OP_OPT_STEP_ADAMW:
+        case HTP_OP_OPT_STEP_SGD:
+            return op_opt_step(octx);
+
         case HTP_OP_TOP_K_MASK:
             return op_top_k_mask(octx);
 

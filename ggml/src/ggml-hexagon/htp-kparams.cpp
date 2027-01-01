@@ -52,6 +52,8 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_REPEAT:          return HTP_OP_REPEAT;
         case GGML_OP_CUMSUM:          return HTP_OP_CUMSUM;
         case GGML_OP_OUT_PROD:        return HTP_OP_OUT_PROD;
+        case GGML_OP_OPT_STEP_ADAMW:  return HTP_OP_OPT_STEP_ADAMW;
+        case GGML_OP_OPT_STEP_SGD:    return HTP_OP_OPT_STEP_SGD;
         case GGML_OP_TOP_K_MASK:      return HTP_OP_TOP_K_MASK;
         case GGML_OP_FILL:            return HTP_OP_FILL;
         case GGML_OP_DIAG:            return HTP_OP_DIAG;
@@ -4527,6 +4529,49 @@ static bool htp_kparams_solve_cumsum(
     return true;
 }
 
+static bool htp_kparams_solve_opt_step(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op,
+    struct htp_opt_step_kernel_params * kparams
+) {
+    memset(kparams, 0, sizeof(*kparams));
+
+    // the weight, the grad and the momenta, then the optimizer parameters
+    const int n_tensors = op->op == GGML_OP_OPT_STEP_ADAMW ? 4 : 2;
+    for (int i = 0; i < n_tensors; ++i) {
+        if (op->src[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[i])) {
+            return false;
+        }
+    }
+    if (op->src[n_tensors]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[n_tensors])) {
+        return false;
+    }
+
+    const int64_t n_elems = ggml_nelements(op);
+    if (n_elems > INT32_MAX) {
+        return false;
+    }
+
+    // small chunks keep the DMA busy, but each thread needs enough work
+    const uint32_t min_chunk_elems = 1024;
+    const uint32_t max_chunk_elems = 8192;
+
+    const uint32_t n_hvx          = htp_session_n_hvx(sess);
+    const uint32_t elems_per_hvx  = (std::max)((uint32_t) ((n_elems + n_hvx - 1) / n_hvx), min_chunk_elems);
+    const uint32_t chunks_per_hvx = (elems_per_hvx + max_chunk_elems - 1) / max_chunk_elems;
+
+    kparams->n_elems     = (uint32_t) n_elems;
+    kparams->chunk_elems = hex_round_up((elems_per_hvx + chunks_per_hvx - 1) / chunks_per_hvx, 32);
+    kparams->n_chunks    = (kparams->n_elems + kparams->chunk_elems - 1) / kparams->chunk_elems;
+    kparams->n_hvx       = (std::min)(n_hvx, kparams->n_chunks);
+
+    struct htp_opt_step_vtcm_layout layout;
+    htp_opt_step_vtcm_layout_build(&layout, kparams->chunk_elems, n_tensors, kparams->n_hvx);
+    kparams->vtcm_size = (uint32_t) layout.total_bytes;
+
+    return layout.total_bytes <= htp_session_vtcm_size(sess);
+}
+
 // Tile size for HMX: all the src1 rows if possible, so that src0 is converted one time only
 static bool htp_out_prod_solve_hmx(
     const struct ggml_hexagon_session * sess,
@@ -7099,6 +7144,10 @@ bool htp_kparams_solve(
 
         case HTP_OP_OUT_PROD:
             return htp_kparams_invoke<htp_kparams_solve_out_prod>(sess, op, kparams);
+
+        case HTP_OP_OPT_STEP_ADAMW:
+        case HTP_OP_OPT_STEP_SGD:
+            return htp_kparams_invoke<htp_kparams_solve_opt_step>(sess, op, kparams);
 
         case HTP_OP_TOP_K_MASK:
             return htp_kparams_invoke<htp_kparams_solve_top_k_mask>(sess, op, kparams);

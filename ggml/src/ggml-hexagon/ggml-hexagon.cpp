@@ -2674,11 +2674,30 @@ static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_sessio
     ggml_hexagon_tensor_set_flags(tensor, HTP_TENSOR_TILED);
 }
 
+// a weight can become a trained parameter after it was repacked by an inference graph
+static void ggml_hexagon_tensor_unpack_param(ggml_tensor * tensor, ggml_hexagon_session * sess) {
+    if (!(tensor->flags & GGML_TENSOR_FLAG_PARAM) || !ggml_hexagon_tensor_is_tiled(tensor)) {
+        return;
+    }
+    HEX_VERBOSE("ggml-hex: %s rt-unpack %s\n", sess->c_name(), htp_format_tensor(tensor, HTP_OPFMT_TENSOR).c_str());
+    // queued ops can still read the tiles
+    sess->flush_sync();
+    std::vector<uint8_t> raw(ggml_nbytes(tensor));
+    htp_unpack_tensor_tiled(raw.data(), tensor, 0, raw.size());
+    memcpy(tensor->data, raw.data(), raw.size());
+    ggml_hexagon_tensor_clear_flags(tensor, HTP_TENSOR_TILED);
+}
+
 static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_session * sess) {
     for (int i = 0; i < graph->n_nodes; ++i) {
         ggml_tensor * n = graph->nodes[i];
         if (!ggml_hexagon_op_is_compute(n)) {
             continue;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (n->src[j]) {
+                ggml_hexagon_tensor_unpack_param(n->src[j]->view_src ? n->src[j]->view_src : n->src[j], sess);
+            }
         }
         if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
             ggml_hexagon_tensor_repack(n->src[0], sess);
