@@ -54,6 +54,8 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_OUT_PROD:        return HTP_OP_OUT_PROD;
         case GGML_OP_OPT_STEP_ADAMW:  return HTP_OP_OPT_STEP_ADAMW;
         case GGML_OP_OPT_STEP_SGD:    return HTP_OP_OPT_STEP_SGD;
+        case GGML_OP_CROSS_ENTROPY_LOSS:      return HTP_OP_CROSS_ENTROPY_LOSS;
+        case GGML_OP_CROSS_ENTROPY_LOSS_BACK: return HTP_OP_CROSS_ENTROPY_LOSS_BACK;
         case GGML_OP_TOP_K_MASK:      return HTP_OP_TOP_K_MASK;
         case GGML_OP_FILL:            return HTP_OP_FILL;
         case GGML_OP_DIAG:            return HTP_OP_DIAG;
@@ -4572,6 +4574,47 @@ static bool htp_kparams_solve_opt_step(
     return layout.total_bytes <= htp_session_vtcm_size(sess);
 }
 
+static bool htp_kparams_solve_cross_entropy(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op,
+    struct htp_cross_entropy_kernel_params * kparams
+) {
+    memset(kparams, 0, sizeof(*kparams));
+
+    const bool back = op->op == GGML_OP_CROSS_ENTROPY_LOSS_BACK;
+    for (int i = 0; i < (back ? 3 : 2); ++i) {
+        if (op->src[i]->type != GGML_TYPE_F32 || op->src[i]->nb[0] != sizeof(float)) {
+            return false;
+        }
+    }
+    if (op->type != GGML_TYPE_F32 || op->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    const struct ggml_tensor * logits = op->src[back ? 1 : 0];
+
+    const int64_t nc = logits->ne[0];
+    const int64_t nr = ggml_nrows(logits);
+    if (nc > HTP_CROSS_ENTROPY_MAX_CHUNKS * HTP_CROSS_ENTROPY_CHUNK_ELEMS || nr > INT32_MAX) {
+        return false;
+    }
+
+    const uint32_t min_chunks = back ? HTP_CROSS_ENTROPY_MIN_CHUNKS : 1;
+    kparams->chunk_elems = (std::min)((uint32_t) hex_round_up(((uint32_t) nc + min_chunks - 1) / min_chunks, 32), (uint32_t) HTP_CROSS_ENTROPY_CHUNK_ELEMS);
+    kparams->n_chunks    = (std::max)(((uint32_t) nc + kparams->chunk_elems - 1) / kparams->chunk_elems, min_chunks);
+
+    struct htp_cross_entropy_vtcm_layout layout;
+    for (uint32_t n_hvx = (std::min)(htp_session_n_hvx(sess), (uint32_t) nr); n_hvx > 0; --n_hvx) {
+        htp_cross_entropy_vtcm_layout_build(&layout, kparams->n_chunks, kparams->chunk_elems, back, n_hvx);
+        if (layout.total_bytes <= htp_session_vtcm_size(sess)) {
+            kparams->n_hvx     = n_hvx;
+            kparams->vtcm_size = (uint32_t) layout.total_bytes;
+            return true;
+        }
+    }
+    return false;
+}
+
 // Tile size for HMX: all the src1 rows if possible, so that src0 is converted one time only
 static bool htp_out_prod_solve_hmx(
     const struct ggml_hexagon_session * sess,
@@ -7175,6 +7218,10 @@ bool htp_kparams_solve(
         case HTP_OP_OPT_STEP_ADAMW:
         case HTP_OP_OPT_STEP_SGD:
             return htp_kparams_invoke<htp_kparams_solve_opt_step>(sess, op, kparams);
+
+        case HTP_OP_CROSS_ENTROPY_LOSS:
+        case HTP_OP_CROSS_ENTROPY_LOSS_BACK:
+            return htp_kparams_invoke<htp_kparams_solve_cross_entropy>(sess, op, kparams);
 
         case HTP_OP_TOP_K_MASK:
             return htp_kparams_invoke<htp_kparams_solve_top_k_mask>(sess, op, kparams);

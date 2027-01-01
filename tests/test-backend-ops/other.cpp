@@ -3142,14 +3142,21 @@ struct test_cross_entropy_loss : public test_case {
 struct test_cross_entropy_loss_back : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
+    const float range; // of the logits and of the labels before softmax
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return VARS_TO_STR3(type, ne, range);
     }
 
     test_cross_entropy_loss_back(ggml_type type = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {10, 5, 4, 3})
-        : type(type), ne(ne) {}
+            std::array<int64_t, 4> ne = {10, 5, 4, 3}, float range = 1.0f)
+        : type(type), ne(ne), range(range) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -range, range);
+        }
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * grad = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
@@ -5198,6 +5205,11 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {30000, 2, 1, 1}, true));
     test_cases.emplace_back(new test_cross_entropy_loss_back(GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss_back(GGML_TYPE_F32, {30000, 1, 1, 1}));
+    for (std::array<int64_t, 4> ne : {std::array<int64_t, 4>{2, 3, 1, 1}, {97, 5, 3, 2}, {40007, 11, 1, 1}}) {
+        test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, ne));
+        test_cases.emplace_back(new test_cross_entropy_loss_back(GGML_TYPE_F32, ne));
+        test_cases.emplace_back(new test_cross_entropy_loss_back(GGML_TYPE_F32, ne, 20.0f));
+    }
 
     test_cases.emplace_back(new test_opt_step_adamw(GGML_TYPE_F32, {10, 5, 4, 3}));
     test_cases.emplace_back(new test_opt_step_sgd(GGML_TYPE_F32, {10, 5, 4, 3}));
@@ -5228,6 +5240,8 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_opt_step_adamw(GGML_TYPE_F32, ne));
         test_cases.emplace_back(new test_opt_step_sgd(GGML_TYPE_F32, ne));
     }
+    test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {65536, 64, 1, 1}));
+    test_cases.emplace_back(new test_cross_entropy_loss_back(GGML_TYPE_F32, {65536, 64, 1, 1}));
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));

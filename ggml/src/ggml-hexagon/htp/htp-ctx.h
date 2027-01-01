@@ -191,6 +191,7 @@ int op_ssm_scan(struct htp_ops_context * octx);
 int op_cumsum(struct htp_ops_context * octx);
 int op_out_prod(struct htp_ops_context * octx);
 int op_opt_step(struct htp_ops_context * octx);
+int op_cross_entropy(struct htp_ops_context * octx);
 int hmx_f16_out_prod(struct htp_ops_context * octx);
 int op_top_k_mask(struct htp_ops_context * octx);
 int op_fill(struct htp_ops_context * octx);

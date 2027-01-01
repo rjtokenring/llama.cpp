@@ -1061,6 +1061,10 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_OPT_STEP_SGD:
             return op_opt_step(octx);
 
+        case HTP_OP_CROSS_ENTROPY_LOSS:
+        case HTP_OP_CROSS_ENTROPY_LOSS_BACK:
+            return op_cross_entropy(octx);
+
         case HTP_OP_TOP_K_MASK:
             return op_top_k_mask(octx);
 

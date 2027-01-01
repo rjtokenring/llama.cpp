@@ -44,6 +44,7 @@ add_library(${HTP_LIB} SHARED
     cumsum-ops.c
     out-prod-ops.c
     opt-step-ops.c
+    cross-entropy-ops.c
     out-prod-hmx-f16.c
     top-k-mask-ops.c
     fill-ops.c
