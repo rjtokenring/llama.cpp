@@ -297,8 +297,8 @@ static std::string format_kernel_params(const htp_opnode & node) {
         snprintf(str, max_size, "nhvx %u chunk %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->chunk_elems, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_OUT_PROD) {
         const auto * kparams = node.kparams<htp_out_prod_kernel_params>();
-        snprintf(str, max_size, "%snhvx %u tile %ux%u jobs %u vtcm %u", kparams->hmx ? "hmx-f16 " : kparams->swap ? "swap " : "", (unsigned int) kparams->n_hvx, (unsigned int) kparams->tile_rows,
-                 (unsigned int) kparams->tile_cols, (unsigned int) kparams->n_jobs, (unsigned int) kparams->vtcm_size);
+        snprintf(str, max_size, "%snhvx %u tile %ux%u k %u jobs %u vtcm %u", kparams->hmx ? "hmx-f16 " : kparams->swap ? "swap " : "", (unsigned int) kparams->n_hvx, (unsigned int) kparams->tile_rows,
+                 (unsigned int) kparams->tile_cols, (unsigned int) kparams->k_block, (unsigned int) kparams->n_jobs, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_OPT_STEP_ADAMW || node.opcode == HTP_OP_OPT_STEP_SGD) {
         const auto * kparams = node.kparams<htp_opt_step_kernel_params>();
         snprintf(str, max_size, "nhvx %u chunk %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->chunk_elems, (unsigned int) kparams->vtcm_size);

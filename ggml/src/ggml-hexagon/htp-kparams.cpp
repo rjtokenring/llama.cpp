@@ -4590,10 +4590,6 @@ static bool htp_out_prod_solve_hmx(
     if (src0_type != GGML_TYPE_F32 && src0_type != GGML_TYPE_F16 && !src0_tiled) {
         return false;
     }
-    // the scaled values are less than 2, so a sum of nk products must fit in fp16
-    if (4 * (uint64_t) nk > 65504) {
-        return false;
-    }
     // HVX is faster for small sizes, limits measured on v75
     if (nk < 32 || ne0 < 16 || ne1 < 16 || (uint64_t) ne0 * ne1 * nk < 64 * 1024) {
         return false;
@@ -4613,15 +4609,44 @@ static bool htp_out_prod_solve_hmx(
         act_tiles *= 2;
     }
 
+    // the scaled values are less than 2, so the sum of the products of one call must fit in fp16
+    bool     fits    = false;
+    uint32_t k_block = 0;
+
     struct htp_out_prod_hmx_vtcm_layout layout;
-    while (true) {
-        htp_out_prod_hmx_vtcm_layout_build(&layout, tile_rows, tile_cols, nk, src0_type, src0_tiled, src1_trans, act_tiles, n_hvx);
-        if (layout.total_bytes <= vtcm_size) {
+    while (4 * (uint64_t) nk <= 65504) {
+        htp_out_prod_hmx_vtcm_layout_build(&layout, tile_rows, tile_cols, nk, k_block, src0_type, src0_tiled, src1_trans, act_tiles, n_hvx);
+        fits = layout.total_bytes <= vtcm_size;
+        if (fits) {
             break;
         }
         if (act_tiles > 1) {
             act_tiles /= 2;
         } else if (tile_cols > 128) {
+            tile_cols = hex_round_up(tile_cols / 2, col_align);
+        } else if (tile_rows > 128) {
+            tile_rows = hex_round_up(tile_rows / 2, 32);
+        } else {
+            break;
+        }
+    }
+
+    // Blocks of k: all the dst in one tile if possible, so that src0 and src1 are read one time only
+    if (!fits) {
+        act_tiles = 1;
+        tile_rows = hex_round_up(ne1, 32);
+        tile_cols = max_cols;
+        k_block   = (std::min)((uint32_t) hex_round_up(nk, 32), 1024u);
+    }
+    while (!fits) {
+        htp_out_prod_hmx_vtcm_layout_build(&layout, tile_rows, tile_cols, nk, k_block, src0_type, src0_tiled, src1_trans, act_tiles, n_hvx);
+        fits = layout.total_bytes <= vtcm_size;
+        if (fits) {
+            break;
+        }
+        if (k_block > 256) {
+            k_block = hex_round_up(k_block / 2, 32);
+        } else if (tile_cols > 128 && tile_cols >= tile_rows) {
             tile_cols = hex_round_up(tile_cols / 2, col_align);
         } else if (tile_rows > 128) {
             tile_rows = hex_round_up(tile_rows / 2, 32);
@@ -4635,6 +4660,7 @@ static bool htp_out_prod_solve_hmx(
     kparams->tile_rows   = tile_rows;
     kparams->tile_cols   = tile_cols;
     kparams->act_tiles   = act_tiles;
+    kparams->k_block     = k_block;
     kparams->n_row_tiles = (ne1 + tile_rows - 1) / tile_rows;
     kparams->n_col_tiles = (ne0 + tile_cols - 1) / tile_cols;
     kparams->src1_trans  = src1_trans;
@@ -4659,6 +4685,7 @@ static bool htp_kparams_solve_out_prod(
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:

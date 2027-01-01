@@ -981,6 +981,33 @@ struct test_out_prod : public test_case {
     }
 };
 
+// The magnitude changes along both dims of a and b: uniform data hides errors in a backend that scales rows or columns
+struct test_out_prod_scaled : public test_out_prod {
+    using test_out_prod::test_out_prod;
+
+    std::string vars() override {
+        return test_out_prod::vars() + ",scaled";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(42);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue; // a view would overwrite its source
+            }
+            GGML_ASSERT(t->type == GGML_TYPE_F32);
+            std::vector<float> data(ggml_nelements(t));
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                const int64_t i0 = i % t->ne[0];
+                const int64_t i1 = i / t->ne[0] % t->ne[1];
+                data[i] = dist(rng) * (1 + i0 / 32 % 29) * (1 + i1 / 32 % 29);
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+    }
+};
+
 // GGML_OP_OUT_PROD on a weight also used by GGML_OP_MUL_MAT, as in the backward pass of MUL_MAT.
 // The mul_mat runs first, so a backend that changes the weight layout in place must still read it right in out_prod.
 struct test_out_prod_after_mul_mat : public test_case {
@@ -2578,7 +2605,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 128, 128, 128, {1, 1}, {2, 1}, false, true));
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 128, 128, 128, {1, 1}, {2, 1}, true, true));
 
-    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         test_cases.emplace_back(new test_out_prod_after_mul_mat(type, 256, 16, 32, false));
         test_cases.emplace_back(new test_out_prod_after_mul_mat(type, 1280, 130, 200, true));
     }
@@ -2599,6 +2626,16 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 1056, 131,  333, {1, 1}, {1, 1}, trans_b));
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 1056, 131,  333, {1, 1}, {1, 1}, trans_b));
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,   20, 4096, 1100, {1, 1}, {1, 1}, trans_b));
+    }
+
+    for (bool trans_b : {false, true}) {
+        test_cases.emplace_back(new test_out_prod_scaled(GGML_TYPE_F32, GGML_TYPE_F32, 1056, 131,   333, {1, 1}, {1, 1}, trans_b));
+        test_cases.emplace_back(new test_out_prod_scaled(GGML_TYPE_F32, GGML_TYPE_F32,  165,  71, 16500, {1, 1}, {1, 1}, trans_b));
+    }
+
+    // many rows, as in the backward pass of the output matrix
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q1_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_out_prod_after_mul_mat(type, 256, 71, 16500, true));
     }
 
     // ne2 sweep to cover the cublasSgemmStridedBatched path (dps2 == 1, ne2 > 1)
@@ -2625,6 +2662,8 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
         test_cases.emplace_back(new test_out_prod_after_mul_mat(type, 1024, 512, 1024, true));
     }
+    // output matrix
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 1024, 256, 65536, {1, 1}, {1, 1}, true));
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 1024,   16, 512, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,   16, 1024, 512, {1, 1}, {1, 1}));
 

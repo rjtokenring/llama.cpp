@@ -449,8 +449,9 @@ int op_out_prod(struct htp_ops_context * octx) {
             case HTP_TYPE_Q1_0: pctx.dequant_tiled = hvx_dequantize_row_tiled_q1_0_f32; break;
             case HTP_TYPE_Q2_0: pctx.dequant_tiled = hvx_dequantize_row_tiled_q2_0_f32; break;
             case HTP_TYPE_Q4_0: pctx.dequant_tiled = hvx_dequantize_row_tiled_q4_0_f32; break;
-            case HTP_TYPE_Q8_0: pctx.dequant_tiled = hvx_dequantize_row_tiled_q8_0_f32; break;
+            case HTP_TYPE_Q4_1: // same tile layout as q4_K
             case HTP_TYPE_Q4_K: pctx.dequant_tiled = hvx_dequantize_row_tiled_q4_k_f32; break;
+            case HTP_TYPE_Q8_0: pctx.dequant_tiled = hvx_dequantize_row_tiled_q8_0_f32; break;
             case HTP_TYPE_Q5_K: pctx.dequant_tiled = hvx_dequantize_row_tiled_q5_k_f32; break;
             case HTP_TYPE_Q6_K: pctx.dequant_tiled = hvx_dequantize_row_tiled_q6_k_f32; break;
             default:            return HTP_STATUS_NO_SUPPORT;
@@ -466,6 +467,7 @@ int op_out_prod(struct htp_ops_context * octx) {
             case HTP_TYPE_Q1_0: pctx.dequant_flat = hvx_dequantize_row_flat_q1_0_f32; break;
             case HTP_TYPE_Q2_0: pctx.dequant_flat = hvx_dequantize_row_flat_q2_0_f32; break;
             case HTP_TYPE_Q4_0: pctx.dequant_flat = hvx_dequantize_row_flat_q4_0_f32; break;
+            case HTP_TYPE_Q4_1: pctx.dequant_flat = hvx_dequantize_row_flat_q4_1_f32; break;
             case HTP_TYPE_Q8_0: pctx.dequant_flat = hvx_dequantize_row_flat_q8_0_f32; break;
             case HTP_TYPE_Q4_K: pctx.dequant_flat = hvx_dequantize_row_flat_q4_k_f32; break;
             case HTP_TYPE_Q5_K: pctx.dequant_flat = hvx_dequantize_row_flat_q5_k_f32; break;
