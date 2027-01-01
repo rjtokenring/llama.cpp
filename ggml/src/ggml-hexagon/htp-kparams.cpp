@@ -4545,6 +4545,10 @@ static bool htp_out_prod_solve_hmx(
     if (src0_type != GGML_TYPE_F32 && src0_type != GGML_TYPE_F16 && !src0_tiled) {
         return false;
     }
+    // the scaled values are less than 2, so a sum of nk products must fit in fp16
+    if (4 * (uint64_t) nk > 65504) {
+        return false;
+    }
     // HVX is faster for small sizes, limits measured on v75
     if (nk < 32 || ne0 < 16 || ne1 < 16 || (uint64_t) ne0 * ne1 * nk < 64 * 1024) {
         return false;

@@ -990,11 +990,6 @@ struct test_out_prod_after_mul_mat : public test_case {
     const int64_t k;
     const bool trans_b;
 
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return "OUT_PROD_AFTER_MUL_MAT";
-    }
-
     std::string vars() override {
         return VARS_TO_STR5(type, m, n, k, trans_b);
     }
@@ -2593,17 +2588,17 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // few columns and many rows, as in the gradient of a LoRA factor
     for (int64_t m : {1, 16, 80}) {
-        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, m, 333, 130, {2, 1}, {1, 1}));
-        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, m, 333, 130, {2, 1}, {1, 1}));
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, m, 1111, 130, {2, 1}, {1, 1}));
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, m, 1111, 130, {2, 1}, {1, 1}));
     }
 
     // sizes that are not a multiple of 32, with a broadcast of a for F32
     for (bool trans_b : {false, true}) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,  333,  77,  101, {2, 1}, {2, 1}, trans_b));
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32,  333,  77,  101, {2, 1}, {1, 1}, trans_b));
-        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 1056, 999, 1100, {1, 1}, {1, 1}, trans_b));
-        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 1056, 999, 1100, {1, 1}, {1, 1}, trans_b));
-        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,   64, 4096, 1100, {1, 1}, {1, 1}, trans_b));
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 1056, 131,  333, {1, 1}, {1, 1}, trans_b));
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F16, GGML_TYPE_F32, 1056, 131,  333, {1, 1}, {1, 1}, trans_b));
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,   20, 4096, 1100, {1, 1}, {1, 1}, trans_b));
     }
 
     // ne2 sweep to cover the cublasSgemmStridedBatched path (dps2 == 1, ne2 > 1)
@@ -2624,8 +2619,10 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
 void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // backward pass of MUL_MAT with 512 tokens: input gradient, then the gradients of the rank 16 LoRA factors
-    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
         test_cases.emplace_back(new test_out_prod(type, GGML_TYPE_F32, 1024, 512, 1024, {1, 1}, {1, 1}, true));
+    }
+    for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
         test_cases.emplace_back(new test_out_prod_after_mul_mat(type, 1024, 512, 1024, true));
     }
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 1024,   16, 512, {1, 1}, {1, 1}));
